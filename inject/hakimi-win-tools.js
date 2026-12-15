@@ -645,6 +645,27 @@
     return String(clone.textContent || '').trim();
   }
 
+  function extractCodeBodyFromCard(card, headerRow) {
+    // 1) 优先从 <pre> / <code> / CodeMirror 正文节点读取（严格剥离注入按钮文本，P2-04）
+    const codeNodes = [...card.querySelectorAll('pre, code, .cm-content')].filter(
+      (n) => (!headerRow || !headerRow.contains(n)) && !n.hasAttribute(RUN_BTN_ATTR)
+    );
+    if (codeNodes.length > 0) {
+      const primary = codeNodes.find((n) => n.tagName === 'PRE') || codeNodes[0];
+      const txt = extractCleanTextExcludingInjected(primary);
+      if (txt) return txt;
+    }
+    // 2) 兼容官方非 <pre> 代码块卡片（逐行 <div> 渲染）：只读 body 子节点，严禁读取列表/正文段落
+    const lines = [];
+    for (const child of card.children) {
+      if (child === headerRow || child.contains(headerRow)) continue;
+      if (child.hasAttribute(RUN_BTN_ATTR)) continue;
+      const t = extractCleanTextExcludingInjected(child);
+      if (t) lines.push(t);
+    }
+    return lines.join('\n').trim();
+  }
+
   function createInlineHeaderRunButton(dark, getPayload) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -728,59 +749,41 @@
     'UL', 'OL', 'LI', 'P', 'BLOCKQUOTE', 'TABLE', 'TBODY', 'TR', 'TD', 'FORM',
   ]);
 
-  function isRealCodeHeaderBar(headerRow, preEl) {
-    if (!headerRow || headerRow.nodeType !== 1) return false;
-    if (headerRow.tagName !== 'DIV' && headerRow.tagName !== 'HEADER') return false;
-    if (headerRow.contains(preEl)) return false;
-    if (headerRow.querySelector('pre, ul, ol, li, a[href]')) return false;
-    if (!isVisible(headerRow)) return false;
-    const hr = headerRow.getBoundingClientRect();
-    if (hr.height < 16 || hr.height > 52) return false;
-    return true;
+  function getHeaderNonButtonText(headerRow) {
+    const clone = headerRow.cloneNode(true);
+    for (const b of clone.querySelectorAll('button, [role="button"], a')) b.remove();
+    return String(clone.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
-  function findLangLabelInHeader(headerRow) {
-    const nodes = headerRow.querySelectorAll('span, div, label, code');
-    for (const el of nodes) {
-      if (el.children.length > 0) continue;
-      if (el.closest('button, a, [role="button"]')) continue;
-      if (isInsideHakimiUi(el)) continue;
-      const rawLang = String(el.textContent || '').trim().toLowerCase();
-      if (!rawLang || rawLang.length > 16) continue;
-      if (!isVisible(el)) continue;
-      const lr = el.getBoundingClientRect();
-      if (lr.height > 36 || lr.width > 160) continue;
-      return rawLang;
-    }
-    return '';
-  }
-
-  function findCodeHeaderButtons(headerRow) {
+  function findCodeHeaderButtons(headerRow, langRect) {
     return [...headerRow.querySelectorAll('button, [role="button"]')].filter((b) => {
       if (b.hasAttribute(RUN_BTN_ATTR) || !isVisible(b)) return false;
       if (b.tagName === 'A' || b.closest('a[href]')) return false;
-      // 排除正文文件芯片（如含文件扩展名的长按钮），仅匹配代码块右上角操作按钮（复制/@/换行等）
+      // 代码块顶栏操作按钮（@ / 复制 / 换行等）要么纯图标无文字，要么极短操作名；绝非 README.md 这类文件芯片
       const txt = String(b.textContent || '').trim();
-      if (txt.length > 16 || /\.[a-z0-9]{1,6}$/i.test(txt)) return false;
+      if (txt.length > 10 || /\.[a-z0-9]{1,6}$/i.test(txt)) return false;
+      // 操作按钮必须位于左侧语言标签的右侧
+      if (langRect && langRect.right > 0) {
+        const br = b.getBoundingClientRect();
+        if (br.left < langRect.right - 2) return false;
+      }
       return true;
     });
   }
 
-  function findHeaderAndCardForPre(pre) {
-    let bodyNode = pre;
-    for (let depth = 0; depth < 3 && bodyNode && bodyNode.parentElement; depth++) {
-      const card = bodyNode.parentElement;
-      if (!card || PROSE_CONTAINER_TAGS.has(card.tagName)) break;
-      // 代码块卡片内只能包含这一个 <pre>，防止误命中整个对话回复容器
-      if (card.querySelectorAll('pre').length !== 1) break;
-
-      const prev = bodyNode.previousElementSibling;
-      if (prev && isRealCodeHeaderBar(prev, pre)) {
-        return { card, headerRow: prev };
-      }
-      bodyNode = card;
+  function isLikelyOfficialCodeCard(card, headerRow) {
+    if (!card || card.nodeType !== 1) return false;
+    if (PROSE_CONTAINER_TAGS.has(card.tagName)) return false;
+    if (card.tagName !== 'DIV' && card.tagName !== 'FIGURE') return false;
+    // 代码块卡片通常只有 2~4 个直接子元素（顶栏 + 代码正文，偶尔含折叠/状态条），且顶栏必须是第一个子元素
+    if (card.children.length < 2 || card.children.length > 4) return false;
+    if (card.children[0] !== headerRow) return false;
+    // 代码正文子区绝不应包含列表项、标题或正文链接（彻底排除对话正文与列表容器误判）
+    for (const child of card.children) {
+      if (child === headerRow) continue;
+      if (child.querySelector('ul, ol, li, h1, h2, h3, h4, blockquote, a[href]')) return false;
     }
-    return null;
+    return true;
   }
 
   function decorateCodeBlocks() {
@@ -791,9 +794,58 @@
     }
 
     const dark = detectDarkTheme();
-    const pres = document.querySelectorAll('pre');
 
-    // 严格以真实 <pre> 代码块为唯一锚点，彻底杜绝普通正文、列表项或文件链接误插入「▷ 运行」按钮
+    // 通道 1（主力）：兼容官方代码块卡片顶栏（左 powershell/cmd/python/node，右 @ 与复制图标按钮；不限定正文是否为 <pre>）
+    // 同时以五重结构守卫彻底杜绝正文列表项与文件链接芯片误判
+    const leafCandidates = document.querySelectorAll('span, div, label');
+    for (const el of leafCandidates) {
+      if (el.children.length > 0) continue;
+      if (isInsideHakimiUi(el)) continue;
+      if (el.closest('button, a, [role="button"], pre, code')) continue;
+      const rawLang = String(el.textContent || '').trim().toLowerCase();
+      if (!rawLang || rawLang.length > 16 || !RUNNABLE_LANGS.has(rawLang)) continue;
+      if (!isVisible(el)) continue;
+      const lr = el.getBoundingClientRect();
+      if (lr.height > 36 || lr.width > 160) continue;
+
+      let headerRow = el.parentElement;
+      for (let d = 0; headerRow && d < 3; d++, headerRow = headerRow.parentElement) {
+        if (headerRow === document.body) { headerRow = null; break; }
+        if (headerRow.tagName !== 'DIV' && headerRow.tagName !== 'HEADER') continue;
+        if (headerRow.querySelector('ul, ol, li, p, a[href], pre')) { headerRow = null; break; }
+        const hr = headerRow.getBoundingClientRect();
+        if (hr.height < 16 || hr.height > 52) { headerRow = null; break; }
+
+        // 顶栏除按钮外的文字只能是简短语言标识，排除正文段落
+        const nonBtnTxt = getHeaderNonButtonText(headerRow).toLowerCase();
+        if (!nonBtnTxt || nonBtnTxt.length > 24 || !nonBtnTxt.includes(rawLang)) continue;
+
+        const headerBtns = findCodeHeaderButtons(headerRow, lr);
+        if (headerBtns.length < 1) continue;
+
+        const card = headerRow.parentElement;
+        if (!isLikelyOfficialCodeCard(card, headerRow)) continue;
+        if (card.querySelector(`[${RUN_BTN_ATTR}]`)) break;
+
+        const codeText = extractCodeBodyFromCard(card, headerRow);
+        if (!codeText || codeText.length > 20000) break;
+
+        const runner = RUNNABLE_LANGS.get(rawLang);
+        const firstActionBtn = headerBtns[0];
+        const btnGroup = firstActionBtn.parentElement || headerRow;
+        const runBtn = createInlineHeaderRunButton(dark, () => ({
+          runner,
+          code: extractCodeBodyFromCard(card, headerRow) || codeText,
+        }));
+        if (btnGroup === headerRow) runBtn.style.marginLeft = 'auto';
+        btnGroup.insertBefore(runBtn, firstActionBtn);
+        card.setAttribute(CARD_MARK_ATTR, '1');
+        break;
+      }
+    }
+
+    // 通道 2（兜底）：无顶部语言栏的通用 <pre> 代码块
+    const pres = document.querySelectorAll('pre');
     for (const pre of pres) {
       if (isInsideHakimiUi(pre)) continue;
       if (pre.closest(`[${CARD_MARK_ATTR}]`) || pre.querySelector(`[${RUN_BTN_ATTR}]`)) continue;
@@ -801,39 +853,8 @@
 
       const codeEl = pre.querySelector('code') || pre;
       const text = extractCleanTextExcludingInjected(codeEl);
-      if (!text || text.length < 2 || text.length > 20000) continue;
+      if (!text || text.length < 2 || text.length > 2000) continue;
 
-      // 通道 1（主力）：匹配 <pre> 正上方的官方代码块语言头部栏
-      const structured = findHeaderAndCardForPre(pre);
-      if (structured) {
-        const { card, headerRow } = structured;
-        if (card.querySelector(`[${RUN_BTN_ATTR}]`)) continue;
-
-        const headerLang = findLangLabelInHeader(headerRow);
-        if (headerLang) {
-          if (!RUNNABLE_LANGS.has(headerLang)) {
-            card.setAttribute(CARD_MARK_ATTR, '1');
-            continue;
-          }
-          const headerBtns = findCodeHeaderButtons(headerRow);
-          if (headerBtns.length >= 1) {
-            const runner = RUNNABLE_LANGS.get(headerLang);
-            const firstActionBtn = headerBtns[0];
-            const btnGroup = firstActionBtn.parentElement || headerRow;
-            const runBtn = createInlineHeaderRunButton(dark, () => ({
-              runner,
-              code: extractCleanTextExcludingInjected(pre.querySelector('code') || pre),
-            }));
-            if (btnGroup === headerRow) runBtn.style.marginLeft = 'auto';
-            btnGroup.insertBefore(runBtn, firstActionBtn);
-            card.setAttribute(CARD_MARK_ATTR, '1');
-            continue;
-          }
-        }
-      }
-
-      // 通道 2（兜底）：无顶部语言栏的通用 <pre> 代码块
-      if (text.length > 2000) continue;
       const preLang = detectLangFromClasses(pre);
       const codeLang = detectLangFromClasses(codeEl);
       let hasExplicitLang = preLang.explicit || codeLang.explicit;
