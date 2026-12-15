@@ -1,0 +1,29 @@
+# 依赖与构建产物（绝不上传）
+node_modules/
+work/
+out/
+dist/
+
+# 个人运维笔记、内部评审/交接文档、逆向分析工具与缓存（绝不上传）
+CODEX_REVIEW.md
+docs/
+tools/
+Microsoft/
+__pycache__/
+*.pyc
+
+# 备份与运行日志
+*.bak
+*.bak-*
+.sync-backup-*
+.hakimi-sync-meta.json
+*.log
+hakimi-runtime.json
+hakimi-config.json
+
+# 系统与编辑器杂项
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

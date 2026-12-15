@@ -1,0 +1,24 @@
+{
+  "name": "hakimi-cli",
+  "version": "1.0.0",
+  "description": "Standalone Windows enhancement builder and maintenance tool for Antigravity",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BillCai-AAA/antigravity-hakimi-windows.git"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "check": "node hakimi.js check",
+    "build": "node hakimi.js build",
+    "install-copy": "node hakimi.js install",
+    "status": "node hakimi.js status",
+    "uninstall": "node hakimi.js uninstall"
+  },
+  "dependencies": {
+    "@electron/asar": "^4.3.2"
+  }
+}
