@@ -1485,6 +1485,7 @@ function Apply-VerifiedObjToLive($obj, [switch]$IsRollback) {
     if ($auxWarnings.Count -gt 0) {
         Write-SwitchLog ("WARN: Auxiliary file warnings during rollback: " + ($auxWarnings -join '; '))
     }
+    return @($auxWarnings.ToArray())
 }
 
 try { [System.IO.File]::WriteAllText($LogFile, "", $Utf8NoBom) } catch {}
@@ -1565,7 +1566,7 @@ try {
 
     # 3. 写入目标身份并回读校验（进入写入临界区）
     $HasModifiedLive = $true
-    Apply-VerifiedObjToLive $targetObj
+    $null = Apply-VerifiedObjToLive $targetObj
     Write-SwitchLog "Applied and verified target credentials."
 
     # 3.5 目标切换完全成功后，再将本轮已核验的回滚快照原子同步到旧槽位（避免 Step 3 失败导致磁盘保险库与 index.json 指纹失步）
@@ -1609,9 +1610,14 @@ try {
         try {
             # 回滚允许恢复合法的 0 凭据未登录状态（AllowEmpty = $true，P0-05），且启用 -IsRollback 确保辅助文件锁不阻断系统凭据恢复
             $rbObj = Load-AndVerifyVault $RollbackFile $true
-            Apply-VerifiedObjToLive $rbObj -IsRollback
-            Write-SwitchLog "Rolled back cleanly from current run backup."
-            [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已从本轮加密备份自动恢复原账号状态。", $Utf8NoBom)
+            $rbWarnings = @(Apply-VerifiedObjToLive $rbObj -IsRollback)
+            if ($rbWarnings.Count -gt 0) {
+                Write-SwitchLog "Rolled back credentials cleanly with auxiliary file warning(s)."
+                [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已恢复原账号登录凭据，但部分辅助状态文件被占用未能同步（详见 last-switch.log）。", $Utf8NoBom)
+            } else {
+                Write-SwitchLog "Rolled back cleanly from current run backup."
+                [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已从本轮加密备份自动恢复原账号状态。", $Utf8NoBom)
+            }
         } catch {
             Write-SwitchLog "CRITICAL: Rollback failed: $($_.Exception.GetType().Name)"
             [System.IO.File]::WriteAllText($ErrFile, "冷切换失败且自动回滚异常，请保留 accounts 目录下的 _rollback-$RunId.dpapi 文件并检查登录状态。", $Utf8NoBom)
