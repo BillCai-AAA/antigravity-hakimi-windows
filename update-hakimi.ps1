@@ -3,6 +3,7 @@
 param(
     [switch]$AutoRelaunch,
     [switch]$AllowMissingGate,
+    [switch]$NoLaunch,
     [string]$ReadyFile = '',
     [string]$OfficialInstaller = ''
 )
@@ -323,9 +324,10 @@ if ($installRes.ExitCode -ne 0) {
 Clear-BlockedStatus
 
 Head "完成"
-if ($AutoRelaunch) {
-    Relaunch-Hakimi
-} else {
+if ($NoLaunch) {
     Good "用桌面图标「Antigravity 哈基米」启动即可。"
+} else {
+    Relaunch-Hakimi
+    Good "已自动启动「Antigravity 哈基米」（后续也可直接从桌面图标打开）。"
 }
 Write-Host ''
