@@ -1,9 +1,10 @@
-﻿# Requires: 官方 Antigravity 已安装（本脚本只读官方目录，绝不修改官方安装）
+﻿# Requires: 官方 Antigravity 已安装（常规构建只读官方目录；仅在用户确认传入 -OfficialInstaller 时运行官方安装器升级官方端）
 # 独立副本默认位于 %LOCALAPPDATA%\Programs\antigravity-hakimi
 param(
     [switch]$AutoRelaunch,
     [switch]$AllowMissingGate,
-    [string]$ReadyFile = ''
+    [string]$ReadyFile = '',
+    [string]$OfficialInstaller = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
 
 $copyDir = if ($env:HAKIMI_COPY_DIR) { $env:HAKIMI_COPY_DIR } else { "$env:LOCALAPPDATA\Programs\antigravity-hakimi" }
+$officialDir = if ($env:HAKIMI_OFFICIAL_DIR) { $env:HAKIMI_OFFICIAL_DIR } else { "$env:LOCALAPPDATA\Programs\antigravity" }
 $dataDir = if ($env:HAKIMI_WIN_DATA) { $env:HAKIMI_WIN_DATA } else { "$env:APPDATA\Antigravity Hakimi" }
 $statusFile = Join-Path $dataDir "update-status.json"
 
@@ -30,6 +32,22 @@ function Get-HakimiCopyProcesses() {
         })
     } catch {
         # 枚举失败保守返回哨兵，避免误以为无进程运行
+        return @('ENUM_FAILED')
+    }
+}
+
+function Get-OfficialClientProcesses() {
+    $norm = $officialDir.TrimEnd('\') + '\'
+    $normLower = $norm.ToLowerInvariant()
+    try {
+        return @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            if (-not $_.ExecutablePath) { return $false }
+            $ep = $_.ExecutablePath.ToLowerInvariant()
+            if (-not $ep.StartsWith($normLower)) { return $false }
+            $leaf = [System.IO.Path]::GetFileName($ep)
+            return ($leaf -eq 'antigravity.exe' -or $leaf -eq 'language_server.exe')
+        })
+    } catch {
         return @('ENUM_FAILED')
     }
 }
@@ -204,6 +222,27 @@ if ($stillRunning.Count -gt 0) {
     Stop-Here "哈基米副本正在运行。请先完全退出（含任务栏托盘图标），再重新运行本脚本（不影响独立运行的官方版）。"
 }
 Good "哈基米副本未运行"
+
+if ($OfficialInstaller) {
+    Head "0.5/3 运行已确认的官方安装包更新本机官方客户端"
+    if (-not (Test-Path -LiteralPath $OfficialInstaller -PathType Leaf) -or ($OfficialInstaller -notmatch '\.exe$')) {
+        Stop-Here ("找不到有效的官方安装包：" + $OfficialInstaller) -RelaunchOnFail:$AutoRelaunch
+    }
+    $offProcs = Get-OfficialClientProcesses
+    if ($offProcs.Count -gt 0) {
+        if ($offProcs[0] -eq 'ENUM_FAILED') {
+            Stop-Here "无法确认官方 Antigravity 客户端进程状态，请先关闭官方客户端后重试。" -RelaunchOnFail:$AutoRelaunch
+        }
+        Stop-Here "检测到本机官方 Antigravity 客户端正在运行，请先完全退出官方客户端后再重试升级。" -RelaunchOnFail:$AutoRelaunch
+    }
+    Line ("正在执行官方安装包：" + (Split-Path -Leaf $OfficialInstaller))
+    $instProc = Start-Process -FilePath $OfficialInstaller -ArgumentList '/S' -Wait -PassThru
+    if ($instProc.ExitCode -ne 0) {
+        Stop-Here ("官方安装包执行失败（退出码 " + $instProc.ExitCode + "），旧版哈基米副本未改动。") -RelaunchOnFail:$AutoRelaunch
+    }
+    Start-Sleep -Seconds 2
+    Good "官方客户端已升级完成，开始检测注入锚点与账号补丁"
+}
 
 Head "1/3 检查官方版本与注入锚点（只读官方目录）"
 $checkRes = Invoke-NodeStep @("hakimi.js", "check")

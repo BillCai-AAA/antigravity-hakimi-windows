@@ -175,6 +175,35 @@ function clearBlockedStatus() {
   } catch {}
 }
 
+let downloadedOfficialUpdate = { version: '', installerPath: '' };
+
+function validateOfficialInstallerPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  try {
+    const resolved = path.resolve(rawPath.trim());
+    if (!/\.exe$/i.test(resolved)) return '';
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return '';
+    const lower = resolved.toLowerCase();
+    // 禁止指向官方安装目录或哈基米副本目录自身的可执行文件
+    const offNorm = path.resolve(getOfficialDir()).toLowerCase().replace(/[\\/]+$/, '') + '\\';
+    const copyNorm = path.resolve(getCopyDir()).toLowerCase().replace(/[\\/]+$/, '') + '\\';
+    if (lower.startsWith(offNorm) || lower.startsWith(copyNorm)) return '';
+    // 必须位于本地 AppData / Temp / profile 更新缓存目录下
+    const allowedRoots = [
+      process.env.LOCALAPPDATA,
+      path.join(originalHome, 'AppData', 'Local'),
+      app.getPath('userData'),
+      os.tmpdir(),
+    ]
+      .filter(Boolean)
+      .map((p) => path.resolve(p).toLowerCase().replace(/[\\/]+$/, '') + '\\');
+    if (!allowedRoots.some((root) => lower.startsWith(root))) return '';
+    return resolved;
+  } catch {
+    return '';
+  }
+}
+
 function getPendingLocalUpdateVersion() {
   const current = app.getVersion();
   const blocked = readBlockedStatus();
@@ -184,6 +213,13 @@ function getPendingLocalUpdateVersion() {
   const officialVer = readLocalOfficialVersion();
   if (officialVer && compareSemver(officialVer, current) > 0) {
     return officialVer;
+  }
+  if (
+    downloadedOfficialUpdate.version &&
+    compareSemver(downloadedOfficialUpdate.version, current) > 0 &&
+    validateOfficialInstallerPath(downloadedOfficialUpdate.installerPath)
+  ) {
+    return downloadedOfficialUpdate.version;
   }
   return null;
 }
@@ -316,13 +352,75 @@ async function promptBlockedOrLaunch(targetVersion, installerPath, updaterContex
     return true;
   }
 
+  const localOff = readLocalOfficialVersion(true);
+  const validInstaller =
+    localOff && targetVersion && compareSemver(localOff, targetVersion) >= 0
+      ? ''
+      : validateOfficialInstallerPath(installerPath || downloadedOfficialUpdate.installerPath);
+
+  if (validInstaller) {
+    const preOfficialCheck = await checkOfficialClientRunning(getOfficialDir());
+    if (!preOfficialCheck.ok) {
+      await showDialogOnHub(utilsMod, {
+        type: 'warning',
+        title: '无法确认官方客户端状态',
+        message: '请先确认本机官方 Antigravity 客户端已完全退出后再执行同步升级。',
+        buttons: ['确定'],
+      });
+      return false;
+    }
+    if (preOfficialCheck.running) {
+      const procLabel = preOfficialCheck.processes.length ? `（${preOfficialCheck.processes.join(', ')}）` : '';
+      await showDialogOnHub(utilsMod, {
+        type: 'warning',
+        title: '请先退出官方 Antigravity 客户端',
+        message: `检测到本机官方 Antigravity 正在运行${procLabel}`,
+        detail: '同步升级需要先更新本机官方客户端，请先完全退出官方客户端后再点击「同步升级」。',
+        buttons: ['知道了'],
+      });
+      return false;
+    }
+
+    const verLabel = targetVersion || downloadedOfficialUpdate.version || '最新版本';
+    const confirm = await showDialogOnHub(utilsMod, {
+      type: 'question',
+      title: `确认同步升级至 v${verLabel}`,
+      message: `官方新版本 v${verLabel} 已下载就绪，即将联动升级并同步哈基米`,
+      detail:
+        '执行步骤：\n' +
+        `1. 运行已下载的官方安装包将本机官方客户端升级至 v${verLabel}；\n` +
+        '2. 自动检测新版注入锚点与账号校验补丁位置：\n' +
+        '   • 无变化：直接同步升级并自动重启哈基米（旧副本自动备份）；\n' +
+        '   • 补丁位置变化：暂停并弹窗由你决定停止（保留旧版）或照常安装；\n' +
+        '   • 核心结构不兼容：自动中止，当前旧版哈基米完好保留。',
+      buttons: ['取消', '确认升级'],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (confirm.response !== 1) return false;
+
+    const postOfficialCheck = await checkOfficialClientRunning(getOfficialDir());
+    if (!postOfficialCheck.ok || postOfficialCheck.running) {
+      await showDialogOnHub(utilsMod, {
+        type: 'warning',
+        title: '已中止同步升级',
+        message: '检测到本机官方客户端正在运行或状态异常，请先退出官方客户端后重试。',
+        buttons: ['确定'],
+      });
+      return false;
+    }
+
+    await launchUpdateScriptAndQuit(validInstaller, killLanguageServer, utilsMod, false);
+    return true;
+  }
+
   const gate = await confirmPlanGate(utilsMod);
   if (!gate.ok) return false;
-  await launchUpdateScriptAndQuit(installerPath || '', killLanguageServer, utilsMod, gate.allowMissingGate);
+  await launchUpdateScriptAndQuit('', killLanguageServer, utilsMod, gate.allowMissingGate);
   return true;
 }
 
-async function launchUpdateScriptAndQuit(_unusedInstallerPath, killLanguageServer, utilsMod, allowMissingGate) {
+async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, utilsMod, allowMissingGate) {
   const cliDir = getHakimiCliDir();
   const updatePs1 = getUpdateScriptPath();
   if (!cliDir || !updatePs1 || !fs.existsSync(updatePs1)) {
@@ -338,7 +436,18 @@ async function launchUpdateScriptAndQuit(_unusedInstallerPath, killLanguageServe
     return false;
   }
 
-  // 严格遵守“不修改官方安装目录”原则，并直接通过 Node spawn 传递参数数组，原生安全处理含空格路径且确认脚本已就绪后才退出（N-P1-01）
+  const safeInstaller = installerPath ? validateOfficialInstallerPath(installerPath) : '';
+  if (installerPath && !safeInstaller) {
+    await showDialogOnHub(utilsMod, {
+      type: 'error',
+      title: '官方安装包校验未通过',
+      message: '已下载的官方安装包不存在或路径无效，已中止升级。',
+      buttons: ['确定'],
+    });
+    return false;
+  }
+
+  // 直接通过 Node spawn 传递参数数组，原生安全处理含空格路径且确认脚本已就绪后才退出（N-P1-01）
   const readyFile = path.join(os.tmpdir(), `hakimi-upd-ready-${process.pid}-${Date.now()}.tmp`);
   const psArgs = [
     '-NoProfile',
@@ -350,6 +459,7 @@ async function launchUpdateScriptAndQuit(_unusedInstallerPath, killLanguageServe
     '-ReadyFile',
     readyFile,
   ];
+  if (safeInstaller) psArgs.push('-OfficialInstaller', safeInstaller);
   if (allowMissingGate) psArgs.push('-AllowMissingGate');
 
   try {
@@ -419,12 +529,20 @@ function setupHakimiUpdater(deps) {
     getKillLanguageServer,
   } = deps;
 
-  // 严禁官方自动下载安装包或退出时静默安装，消除与本地只读装配流程的状态冲突（N-P1-02）
-  autoUpdater.autoDownload = false;
+  // 方案 A：由用户设置控制是否自动后台下载官方安装包；始终禁止退出时官方静默覆盖（由哈基米确认后统一联动）
+  autoUpdater.autoDownload = Boolean(currentConfig.updater.enabled);
   autoUpdater.autoInstallOnAppQuit = false;
 
+  autoUpdater.on('update-downloaded', (info) => {
+    const ver = String((info && info.version) || '').trim();
+    const rawFile = String((info && info.downloadedFile) || autoUpdater.installerPath || '').trim();
+    const validFile = validateOfficialInstallerPath(rawFile);
+    if (ver && validFile) {
+      downloadedOfficialUpdate = { version: ver, installerPath: validFile };
+    }
+  });
+
   const syncPendingStateToUi = () => {
-    if (!currentConfig.updater.enabled) return false;
     const pendingVer = getPendingLocalUpdateVersion();
     if (!pendingVer) return false;
     const cur = getLastState?.();
@@ -440,15 +558,30 @@ function setupHakimiUpdater(deps) {
   };
 
   setTimeout(() => {
-    syncPendingStateToUi();
+    const blocked = readBlockedStatus();
+    if (blocked && blocked.status === 'needs-confirm') {
+      syncPendingStateToUi();
+      void promptBlockedOrLaunch(blocked.targetVersion, '', {
+        utilsMod,
+        killLanguageServer: getKillLanguageServer(),
+      });
+      return;
+    }
+    if (currentConfig.updater.enabled) {
+      syncPendingStateToUi();
+    }
   }, 4000);
 
   const bridge = {
+    shouldAutoDownload: () => Boolean(currentConfig.updater.enabled),
     syncPendingStateToUi,
-    async handleManualOrAutoCheck(isManual, _doOriginalCheck) {
+    async handleManualOrAutoCheck(isManual, doOriginalCheck) {
       if (!currentConfig.updater.enabled && !isManual) {
         return;
       }
+      autoUpdater.autoDownload = true;
+      autoUpdater.autoInstallOnAppQuit = false;
+
       const blocked = readBlockedStatus();
       if (blocked) {
         syncPendingStateToUi();
@@ -469,7 +602,7 @@ function setupHakimiUpdater(deps) {
             title: '发现新版本',
             message: `检测到本地官方版已更新至 v${localOff}（当前哈基米为 v${app.getVersion()}）`,
             detail:
-              '将使用本地现有增强规则先做兼容性校验与试装；若全部锚点通过，可直接沿用现有增强升至新版，无需等待仓库更新。',
+              '将使用本地现有增强规则先做兼容性与补丁位点检测；若通过可直接沿用现有增强升至新版，无需等待仓库更新。',
             buttons: ['立即校验并同步', '稍后'],
             defaultId: 0,
             cancelId: 1,
@@ -483,24 +616,36 @@ function setupHakimiUpdater(deps) {
         }
         return;
       }
-      // 严守官方目录只读边界：本地官方未升级时不触发官方内建下载循环（N-P1-02）
-      broadcastState({ type: UpdateState.Idle });
-      updateMenuState(MenuUpdateStep.CheckForUpdates);
-      if (isManual) {
-        await showDialogOnHub(utilsMod, {
-          type: 'info',
-          title: '检查更新',
-          message: `当前已与本地官方版 v${localOff || app.getVersion()} 保持同步`,
-          detail:
-            '哈基米严格保持官方安装目录只读。如需升级新版，请先通过官方 Antigravity 客户端完成更新，再在「哈基米设置 → 更新与同步」中一键沿用增强同步。',
-          buttons: ['确定'],
-        });
+      if (
+        downloadedOfficialUpdate.version &&
+        compareSemver(downloadedOfficialUpdate.version, app.getVersion()) > 0 &&
+        validateOfficialInstallerPath(downloadedOfficialUpdate.installerPath)
+      ) {
+        syncPendingStateToUi();
+        if (isManual) {
+          await promptBlockedOrLaunch(downloadedOfficialUpdate.version, downloadedOfficialUpdate.installerPath, {
+            utilsMod,
+            killLanguageServer: getKillLanguageServer(),
+          });
+        }
+        return;
+      }
+      // 联网检查官方服务器：有新版时由官方更新器后台下载并在完成后自动点亮「重启以更新」提示
+      if (typeof doOriginalCheck === 'function') {
+        try {
+          await doOriginalCheck();
+        } catch {}
       }
     },
     async handleQuitAndInstall() {
       const state = getLastState?.();
       const targetVersion = state?.update?.version || getPendingLocalUpdateVersion();
-      return await promptBlockedOrLaunch(targetVersion, '', {
+      const localOff = readLocalOfficialVersion(true);
+      const installerPath =
+        localOff && targetVersion && compareSemver(localOff, targetVersion) >= 0
+          ? ''
+          : validateOfficialInstallerPath(downloadedOfficialUpdate.installerPath || autoUpdater.installerPath || '');
+      return await promptBlockedOrLaunch(targetVersion, installerPath, {
         utilsMod,
         killLanguageServer: getKillLanguageServer(),
       });
@@ -511,6 +656,8 @@ function setupHakimiUpdater(deps) {
     utilsMod,
     getKillLanguageServer,
     autoUpdater,
+    getLastState,
+    UpdateState,
   };
 
   return bridge;
@@ -1412,7 +1559,70 @@ ipcMain.handle('hakimi:reset-custom-icon', async (event) => {
   return { ok: true, shortcutUpdated: Boolean(lnkRes.updated), state };
 });
 
-// ---------------- 阶段 4：双源更新检查（官方源沿用预检 + GitHub 安全只读检查） ----------------
+// ---------------- 阶段 4：双源更新检查（官方客户端联网+本地预检 + GitHub 增强脚本只读检查） ----------------
+
+function buildLocalRepoUpdateCommand(cliDir) {
+  if (!cliDir) return { hasGitRepo: false, updateCommand: '' };
+  const hasGitRepo = fs.existsSync(path.join(cliDir, '.git'));
+  if (!hasGitRepo) return { hasGitRepo: false, updateCommand: '' };
+  const psDir = "'" + String(cliDir).replace(/'/g, "''") + "'";
+  return {
+    hasGitRepo: true,
+    updateCommand: `Set-Location -LiteralPath ${psDir}; git pull; .\\update-hakimi.cmd`,
+  };
+}
+
+function triggerOnlineOfficialCheckBrief(timeoutMs = 3500) {
+  return new Promise((resolve) => {
+    const au = activeUpdaterContext && activeUpdaterContext.autoUpdater;
+    if (!au || typeof au.checkForUpdates !== 'function') {
+      resolve(null);
+      return;
+    }
+    const curState = activeUpdaterContext.getLastState?.();
+    const US = activeUpdaterContext.UpdateState || {};
+    if (
+      curState &&
+      (curState.type === US.Downloading ||
+        curState.type === US.AvailableForDownload ||
+        curState.type === US.Ready)
+    ) {
+      resolve({ state: curState.type, version: curState.update?.version || '' });
+      return;
+    }
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        au.removeListener('update-available', onAvail);
+        au.removeListener('update-not-available', onNotAvail);
+        au.removeListener('update-downloaded', onDownloaded);
+        au.removeListener('error', onErr);
+      } catch {}
+      resolve(val);
+    };
+    const onAvail = (info) => finish({ state: 'downloading', version: String(info?.version || '') });
+    const onNotAvail = (info) => finish({ state: 'up_to_date', version: String(info?.version || '') });
+    const onDownloaded = (info) => finish({ state: 'downloaded_ready', version: String(info?.version || '') });
+    const onErr = (err) => finish({ state: 'error', error: String((err && err.message) || err).slice(0, 140) });
+    const timer = setTimeout(() => finish(null), timeoutMs);
+
+    try {
+      au.autoDownload = true;
+      au.autoInstallOnAppQuit = false;
+      au.once('update-available', onAvail);
+      au.once('update-not-available', onNotAvail);
+      au.once('update-downloaded', onDownloaded);
+      au.once('error', onErr);
+      au.checkForUpdates().catch((err) => onErr(err));
+    } catch (e) {
+      onErr(e);
+    }
+  });
+}
 
 ipcMain.handle('hakimi:dual-update-check', async (event) => {
   requireLocalHub(event);
@@ -1421,17 +1631,67 @@ ipcMain.handle('hakimi:dual-update-check', async (event) => {
   }
   const cliDir = getHakimiCliDir();
   const officialDir = getOfficialDir();
-  const official = await checkOfficialCompatibility({
-    cliDir,
-    officialDir,
-    currentVersion: app.getVersion(),
-    originalHome,
-  });
+  const currentVersion = app.getVersion();
   const repo = currentConfig?.updater?.githubRepo || '';
   const proxyUrl = currentConfig?.proxy?.enabled ? currentConfig.proxy.url : '';
-  const github = repo
-    ? await checkGithubUpdates({ githubRepo: repo, proxyUrl })
-    : { ok: false, configured: false, reason: '未填写 GitHub 仓库（留空则仅检查本地官方源）' };
+
+  const [officialLocal, onlineRes, githubRaw] = await Promise.all([
+    checkOfficialCompatibility({
+      cliDir,
+      officialDir,
+      currentVersion,
+      originalHome,
+    }),
+    triggerOnlineOfficialCheckBrief(3500),
+    repo
+      ? checkGithubUpdates({ githubRepo: repo, proxyUrl })
+      : Promise.resolve({ ok: false, configured: false, reason: '未填写 GitHub 仓库（留空则仅检查官方客户端）' }),
+  ]);
+
+  let official = officialLocal;
+  // 若本地官方尚未升级，但官方更新器已下载好新版或正在后台下载，优先展示在线下载进度/就绪态
+  if (official && official.ok && official.status === 'up_to_date') {
+    const validDl = validateOfficialInstallerPath(
+      downloadedOfficialUpdate.installerPath || activeUpdaterContext?.autoUpdater?.installerPath || ''
+    );
+    const dlVer = downloadedOfficialUpdate.version || (onlineRes && onlineRes.version) || '';
+    const liveState = activeUpdaterContext?.getLastState?.();
+    const US = activeUpdaterContext?.UpdateState || {};
+
+    if (dlVer && compareSemver(dlVer, currentVersion) > 0 && validDl) {
+      official = {
+        ...official,
+        status: 'downloaded_ready',
+        officialVersion: dlVer,
+        hasNewOfficial: true,
+        hasDownloadedInstaller: true,
+      };
+    } else if (
+      (onlineRes && onlineRes.state === 'downloading' && onlineRes.version && compareSemver(onlineRes.version, currentVersion) > 0) ||
+      (liveState && (liveState.type === US.Downloading || liveState.type === US.AvailableForDownload))
+    ) {
+      official = {
+        ...official,
+        status: 'downloading',
+        officialVersion: (onlineRes && onlineRes.version) || liveState?.update?.version || '',
+        hasNewOfficial: true,
+      };
+    } else if (onlineRes && onlineRes.state === 'error' && onlineRes.error) {
+      official = {
+        ...official,
+        onlineCheckError: onlineRes.error,
+      };
+    }
+  }
+
+  const repoCmdInfo = buildLocalRepoUpdateCommand(cliDir);
+  const github = {
+    ...githubRaw,
+    cliDir,
+    hasGitRepo: repoCmdInfo.hasGitRepo,
+    updateCommand: repoCmdInfo.updateCommand,
+  };
+
   return { official, github };
 });
 
@@ -1440,9 +1700,18 @@ ipcMain.handle('hakimi:dual-update-apply-official', async (event) => {
   if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
     throw new Error('Remote SSH 远端窗口不支持更新本机客户端');
   }
-  const targetVer = readLocalOfficialVersion(true) || getPendingLocalUpdateVersion();
+  const localOff = readLocalOfficialVersion(true);
+  const currentVersion = app.getVersion();
+  const hasNewLocal = Boolean(localOff && compareSemver(localOff, currentVersion) > 0);
+  const validDl = validateOfficialInstallerPath(
+    downloadedOfficialUpdate.installerPath || activeUpdaterContext?.autoUpdater?.installerPath || ''
+  );
+  const targetVer = hasNewLocal
+    ? localOff
+    : (downloadedOfficialUpdate.version || getPendingLocalUpdateVersion() || localOff);
+  const installerPath = hasNewLocal ? '' : validDl;
   const ctx = activeUpdaterContext || { utilsMod: null, getKillLanguageServer: () => null };
-  return await promptBlockedOrLaunch(targetVer, '', {
+  return await promptBlockedOrLaunch(targetVer, installerPath, {
     utilsMod: ctx.utilsMod,
     killLanguageServer: ctx.getKillLanguageServer ? ctx.getKillLanguageServer() : null,
   });

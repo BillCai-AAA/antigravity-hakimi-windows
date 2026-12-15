@@ -2130,14 +2130,10 @@
         <section class="card">
           <div class="row">
             <div class="row-info">
-              <div class="row-label">${t('接管自动更新', 'Manage Updates')}</div>
-              <div class="row-desc">${t('拦截官方静默覆盖，优先使用本地增强安全同步。', 'Prevent official overwrites and sync updates with local enhancements.')}</div>
+              <div class="row-label">${t('自动检测官方更新', 'Auto-Check Official Updates')}</div>
+              <div class="row-desc">${t('官方发布新版时自动在后台下载并提醒；经你确认后，再检测补丁兼容性并同步升级哈基米副本。', 'Check and download official updates in the background, then verify patches and sync Hakimi after confirmation.')}</div>
             </div>
             ${renderSwitch('updater-enabled', Boolean(cfg.updater.enabled))}
-          </div>
-          <div class="field-col">
-            <label for="updater-repo" class="row-label">${t('GitHub 仓库（可选）', 'GitHub Repository (Optional)')}</label>
-            <input id="updater-repo" type="text" placeholder="BillCai-AAA/antigravity-hakimi-windows" value="${escHtml(cfg.updater.githubRepo || '')}" />
           </div>
           <div class="row">
             <div class="row-info">
@@ -2145,12 +2141,17 @@
               <div class="row-desc">${
                 state.blockedStatus
                   ? `${t('上次提示：', 'Last notice: ')}${escHtml(state.blockedStatus.reason || t('存在待处理状态', 'Action required'))}`
-                  : t('预检本地官方新版兼容性，并只读查询 GitHub 最新版本。', 'Check local official compatibility and query the latest GitHub release.')
+                  : t('联网检查官方客户端新版本与补丁兼容性，并只读查询哈基米仓库是否有新版脚本。', 'Check official client updates and patch compatibility, plus read-only Hakimi script updates on GitHub.')
               }</div>
             </div>
             <button id="btn-check-update" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('检查', 'Check')}</button>
           </div>
           <div id="dual-update-box" class="field-col" hidden></div>
+          <div class="field-col">
+            <label for="updater-repo" class="row-label">${t('哈基米更新源（GitHub 仓库，可选）', 'Hakimi Source Repo (GitHub, Optional)')}</label>
+            <div class="row-desc">${t('仅用于只读查询哈基米增强脚本是否有新版本（不在后台自动下载执行）；留空则仅检查官方客户端。', 'Read-only check for Hakimi script updates (never auto-executes remote code). Leave blank to check official client only.')}</div>
+            <input id="updater-repo" type="text" placeholder="BillCai-AAA/antigravity-hakimi-windows" value="${escHtml(cfg.updater.githubRepo || '')}" />
+          </div>
         </section>
 
         <h2 class="sec-title">${t('功能开关', 'Features')}</h2>
@@ -2384,61 +2385,93 @@
       let offDesc = '';
       let offBtn = '';
       if (!off.ok) {
-        offDesc = escHtml(off.reason || t('未完成官方源预检。', 'Local official check incomplete.'));
+        offDesc = escHtml(off.reason || t('未完成官方客户端检查。', 'Official client check incomplete.'));
+      } else if (off.status === 'downloaded_ready') {
+        offDesc = t(
+          `已下载官方新版 v${escHtml(off.officialVersion)}（当前 v${escHtml(off.currentVersion)}）。点击确认后将升级官方并自动检测补丁与同步哈基米。`,
+          `Official v${escHtml(off.officialVersion)} downloaded (current v${escHtml(off.currentVersion)}). Confirm to update official client, verify patches, and sync Hakimi.`
+        );
+        offBtn = `<button type="button" id="btn-apply-official" class="primary">${t('同步升级', 'Sync Update')}</button>`;
+      } else if (off.status === 'downloading') {
+        offDesc = t(
+          `发现官方新版 v${escHtml(off.officialVersion || '?')}，正在后台下载中，完成后将自动提示同步升级。`,
+          `Official v${escHtml(off.officialVersion || '?')} is downloading in the background. You will be prompted once ready.`
+        );
       } else if (off.status === 'compatible_ready') {
         offDesc = t(
-          `检测到官方新版 v${escHtml(off.officialVersion)}（当前 v${escHtml(off.currentVersion)}），兼容现有增强规则。`,
-          `Official v${escHtml(off.officialVersion)} detected (current v${escHtml(off.currentVersion)}). Compatible with local enhancements.`
+          `检测到本机官方新版 v${escHtml(off.officialVersion)}（当前 v${escHtml(off.currentVersion)}），注入锚点与账号补丁均兼容。`,
+          `Local official v${escHtml(off.officialVersion)} detected (current v${escHtml(off.currentVersion)}). Compatible with local enhancements.`
         );
         offBtn = `<button type="button" id="btn-apply-official" class="primary">${t('同步升级', 'Sync Update')}</button>`;
       } else if (off.status === 'gate_missing') {
         offDesc = t(
-          `检测到官方新版 v${escHtml(off.officialVersion)}，账号校验补丁锚点已变化。`,
+          `检测到官方新版 v${escHtml(off.officialVersion)}，账号校验补丁位置已变化（旧版哈基米不受影响）。`,
           `Official v${escHtml(off.officialVersion)} detected, but the account check patch anchor changed.`
         );
+        offBtn = `<button type="button" id="btn-apply-official">${t('选择处理…', 'Choose Action…')}</button>`;
       } else if (off.status === 'anchors_broken') {
         offDesc = t(
-          `官方 v${escHtml(off.officialVersion || '?')} 注入锚点已变化（${escHtml((off.failedAnchors || []).join('；') || '未匹配')}），已保留当前版本。`,
+          `官方 v${escHtml(off.officialVersion || '?')} 核心注入锚点已变化（${escHtml((off.failedAnchors || []).join('；') || '未匹配')}），已保留当前旧版。`,
           `Official v${escHtml(off.officialVersion || '?')} anchors changed (${escHtml((off.failedAnchors || []).join('; ') || 'mismatch')}). Current version kept.`
         );
       } else {
+        const onlineHint = off.onlineCheckError
+          ? t(`（联网查询提示：${escHtml(off.onlineCheckError)}）`, ` (online check note: ${escHtml(off.onlineCheckError)})`)
+          : '';
         offDesc = t(
-          `已是最新 v${escHtml(off.officialVersion || state.appVersion)}，锚点正常。`,
+          `已是最新 v${escHtml(off.officialVersion || state.appVersion)}，注入锚点与账号补丁正常。`,
           `Up to date (v${escHtml(off.officialVersion || state.appVersion)}). All anchors valid.`
-        );
+        ) + onlineHint;
       }
 
       let ghDesc = '';
-      let ghBtn = '';
+      let ghBtns = '';
       const ghPageUrl = gh.releaseUrl || gh.htmlUrl || '';
+      const ghUpdateCmd = gh.hasGitRepo && gh.updateCommand ? String(gh.updateCommand) : '';
       if (!gh.configured) {
-        ghDesc = t('未配置 GitHub 仓库。', 'No GitHub repository configured.');
+        ghDesc = t('未配置哈基米 GitHub 仓库（仅检查官方客户端）。', 'No GitHub repository configured (checking official client only).');
       } else if (!gh.ok) {
         ghDesc = t(`检查失败（${escHtml(gh.repo)}）：${escHtml(gh.reason)}`, `Check failed (${escHtml(gh.repo)}): ${escHtml(gh.reason)}`);
       } else {
         const pubTime = gh.publishedAt ? ` · ${escHtml(String(gh.publishedAt).slice(0, 10))}` : '';
         const notesLine = gh.notes ? `<div class="row-desc" style="margin-top:4px;white-space:pre-line;">${escHtml(String(gh.notes).slice(0, 260))}</div>` : '';
-        ghDesc = `${escHtml(gh.repo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${notesLine}`;
-        if (ghPageUrl) {
-          ghBtn = `<button type="button" id="btn-open-gh" class="primary">${t('打开发布页 →', 'Open Release →')}</button>`;
+        const cmdHint = !ghUpdateCmd
+          ? `<div class="row-desc" style="margin-top:4px;">${t('当前工具目录不是 Git 仓库，可打开发布页下载源码覆盖后双击 update-hakimi.cmd。', 'Tool folder is not a Git clone; open the release page to download and re-run update-hakimi.cmd.')}</div>`
+          : '';
+        ghDesc = `${escHtml(gh.repo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${notesLine}${cmdHint}`;
+        const parts = [];
+        if (ghUpdateCmd) {
+          parts.push(`<button type="button" id="btn-copy-gh-cmd">${t('复制更新命令', 'Copy Update Command')}</button>`);
         }
+        if (ghPageUrl) {
+          parts.push(`<button type="button" id="btn-open-gh" class="primary">${t('打开发布页 →', 'Open Release →')}</button>`);
+        }
+        ghBtns = parts.length ? `<div class="btn-group">${parts.join('')}</div>` : '';
       }
 
       dualBox.innerHTML = `
         <div class="dir-item" style="align-items:flex-start;flex-direction:column;gap:6px;padding:8px 10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;width:100%;gap:8px;">
-            <div><b>${t('本地官方源', 'Local Official Source')}</b><div class="row-desc">${offDesc}</div></div>
+            <div><b>${t('官方客户端', 'Official Client')}</b><div class="row-desc">${offDesc}</div></div>
             ${offBtn}
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;width:100%;gap:8px;padding-top:8px;border-top:1px solid color-mix(in srgb, currentColor 9%, transparent);">
-            <div><b>${t('GitHub 发布检查', 'GitHub Release Check')}</b><div class="row-desc">${ghDesc}</div></div>
-            ${ghBtn}
+            <div><b>${t('哈基米增强脚本（GitHub）', 'Hakimi Enhancements (GitHub)')}</b><div class="row-desc">${ghDesc}</div></div>
+            ${ghBtns}
           </div>
         </div>
       `;
 
       shadow.getElementById('btn-apply-official')?.addEventListener('click', () => {
         void ipcRenderer.invoke('hakimi:dual-update-apply-official');
+      });
+      shadow.getElementById('btn-copy-gh-cmd')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(ghUpdateCmd);
+          showBanner(t('已复制更新命令，请粘贴到 PowerShell 终端中执行。', 'Update command copied. Paste and run it in PowerShell.'));
+        } catch {
+          showBanner(t('复制失败，请手动执行：', 'Copy failed. Run manually: ') + ghUpdateCmd);
+        }
       });
       shadow.getElementById('btn-open-gh')?.addEventListener('click', async () => {
         try {

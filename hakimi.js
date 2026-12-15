@@ -521,8 +521,8 @@ function cmdBuild() {
     updater = replaceMustMatch(
       updater,
       'electron_updater_1.autoUpdater.autoDownload = true;',
-      'electron_updater_1.autoUpdater.autoDownload = false;',
-      'updater.js disable official autoDownload'
+      'electron_updater_1.autoUpdater.autoDownload = Boolean(__hakimiUpdaterBridge?.shouldAutoDownload?.());',
+      'updater.js bind autoDownload to Hakimi config'
     );
     updater = replaceMustMatch(
       updater,
@@ -778,8 +778,8 @@ function cmdInstall() {
     if (!stagedMain.includes('require("./hakimi-win-main.cjs")')) {
       throw new Error('staging verification failed: main.js missing hakimi-win-main require');
     }
-    if (!stagedUpdater.includes('autoDownload = false')) {
-      throw new Error('staging verification failed: updater.js did not disable autoDownload');
+    if (!stagedUpdater.includes('__hakimiUpdaterBridge')) {
+      throw new Error('staging verification failed: updater.js missing Hakimi updater bridge');
     }
     for (const helperName of MAIN_HELPERS) {
       const buf = readFileFromAsar(stagedAsar, 'dist/' + helperName);
