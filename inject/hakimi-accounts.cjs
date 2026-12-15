@@ -1564,10 +1564,15 @@ async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, o
 
     coldSwitchInProgress = true;
     try {
-      // 直接通过 Node spawn 传递独立参数数组，原生安全处理含空格路径（N-P1-01），不经由 PS Start-Process 二次拼串
+      // 经由独立 node 进程（detached:true）以参数数组桥接拉起 powershell.exe，规避 Windows 11 直接 detached 拉起 powershell 提前退出码 0 缺陷，且原生安全处理含空格路径（N-P1-01）
+      const psArgs = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
+      const bridgeCode =
+        "const {spawnSync}=require('node:child_process');" +
+        "const r=spawnSync('powershell.exe',JSON.parse(process.argv[1]),{cwd:process.argv[2],stdio:'ignore',windowsHide:true});" +
+        "process.exit(r.status===null?1:r.status);";
       const child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+        process.env.HAKIMI_NODE || 'node',
+        ['-e', bridgeCode, JSON.stringify(psArgs), accountsDir],
         {
           cwd: accountsDir,
           detached: true,

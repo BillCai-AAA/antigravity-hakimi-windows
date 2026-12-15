@@ -188,11 +188,12 @@ function validateOfficialInstallerPath(rawPath) {
     const offNorm = path.resolve(getOfficialDir()).toLowerCase().replace(/[\\/]+$/, '') + '\\';
     const copyNorm = path.resolve(getCopyDir()).toLowerCase().replace(/[\\/]+$/, '') + '\\';
     if (lower.startsWith(offNorm) || lower.startsWith(copyNorm)) return '';
-    // 必须位于本地 AppData / Temp / profile 更新缓存目录下
+    // 必须位于本地 AppData / Temp / 数据目录更新缓存下
     const allowedRoots = [
       process.env.LOCALAPPDATA,
       path.join(originalHome, 'AppData', 'Local'),
       app.getPath('userData'),
+      dataDir,
       os.tmpdir(),
     ]
       .filter(Boolean)
@@ -202,6 +203,32 @@ function validateOfficialInstallerPath(rawPath) {
   } catch {
     return '';
   }
+}
+
+/**
+ * 在 Windows 11 上直接用 detached:true 拉起 powershell.exe 会触发控制台接管导致子进程以退出码 0 提前结束；
+ * 改由独立 node 进程（detached:true）以同步参数数组方式桥接拉起 powershell.exe，既彻底避免含空格/中文路径拼串，
+ * 又确保在主应用 app.quit() 后脚本仍稳定存活且不占用副本目录文件句柄。
+ */
+const DETACHED_PS_BRIDGE_CODE =
+  "const {spawnSync}=require('node:child_process');" +
+  "const hide=process.argv[3]==='1';" +
+  "const r=spawnSync('powershell.exe',JSON.parse(process.argv[1]),{cwd:process.argv[2],stdio:hide?'ignore':'inherit',windowsHide:hide});" +
+  "process.exit(r.status===null?1:r.status);";
+
+function spawnDetachedPowerShell(psArgs, { cwd, env, windowsHide = false }) {
+  const nodeBin = process.env.HAKIMI_NODE || 'node';
+  return spawn(
+    nodeBin,
+    ['-e', DETACHED_PS_BRIDGE_CODE, JSON.stringify(psArgs), cwd, windowsHide ? '1' : '0'],
+    {
+      cwd,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: Boolean(windowsHide),
+      env,
+    }
+  );
 }
 
 function getPendingLocalUpdateVersion() {
@@ -463,10 +490,8 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
   if (allowMissingGate) psArgs.push('-AllowMissingGate');
 
   try {
-    const child = spawn('powershell.exe', psArgs, {
+    const child = spawnDetachedPowerShell(psArgs, {
       cwd: cliDir,
-      detached: true,
-      stdio: 'ignore',
       windowsHide: false,
       env: {
         ...process.env,
@@ -481,7 +506,7 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
     child.on('error', (e) => { spawnErr = e; });
     child.on('exit', (code) => { earlyExitCode = code; });
 
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 12000;
     let started = false;
     while (Date.now() < deadline) {
       if (spawnErr) throw spawnErr;
@@ -511,7 +536,16 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
     });
     return false;
   }
+  // 确认同步脚本已稳定接管后，主动停止语言服务并彻底退出应用（含托盘驻留），让同步脚本立即开始更新并自动重启
+  try {
+    if (typeof killLanguageServer === 'function') {
+      Promise.resolve(killLanguageServer()).catch(() => {});
+    } else {
+      getLanguageServerModuleSafe()?.killLanguageServer?.();
+    }
+  } catch {}
   app.quit();
+  setTimeout(() => app.exit(0), 1200);
   return true;
 }
 
@@ -535,7 +569,12 @@ function setupHakimiUpdater(deps) {
 
   autoUpdater.on('update-downloaded', (info) => {
     const ver = String((info && info.version) || '').trim();
-    const rawFile = String((info && info.downloadedFile) || autoUpdater.installerPath || '').trim();
+    const rawFile = String(
+      (info && info.downloadedFile) ||
+      autoUpdater.installerPath ||
+      (autoUpdater.downloadedUpdateHelper && autoUpdater.downloadedUpdateHelper.file) ||
+      ''
+    ).trim();
     const validFile = validateOfficialInstallerPath(rawFile);
     if (ver && validFile) {
       downloadedOfficialUpdate = { version: ver, installerPath: validFile };
@@ -644,7 +683,12 @@ function setupHakimiUpdater(deps) {
       const installerPath =
         localOff && targetVersion && compareSemver(localOff, targetVersion) >= 0
           ? ''
-          : validateOfficialInstallerPath(downloadedOfficialUpdate.installerPath || autoUpdater.installerPath || '');
+          : validateOfficialInstallerPath(
+              downloadedOfficialUpdate.installerPath ||
+              autoUpdater.installerPath ||
+              (autoUpdater.downloadedUpdateHelper && autoUpdater.downloadedUpdateHelper.file) ||
+              ''
+            );
       return await promptBlockedOrLaunch(targetVersion, installerPath, {
         utilsMod,
         killLanguageServer: getKillLanguageServer(),
@@ -1440,13 +1484,10 @@ ipcMain.handle('hakimi:run-code-block', async (event, { runner, code, cwd }) => 
     ].join('\r\n');
     fs.writeFileSync(wrapperPath, '\uFEFF' + wrapperCode + '\r\n', 'utf8');
 
-    const child = spawn(
-      'powershell.exe',
+    const child = spawnDetachedPowerShell(
       ['-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', wrapperPath],
       {
         cwd: safeCwd,
-        detached: true,
-        stdio: 'ignore',
         windowsHide: false,
         env: {
           ...process.env,
@@ -1652,7 +1693,10 @@ ipcMain.handle('hakimi:dual-update-check', async (event) => {
   // 若本地官方尚未升级，但官方更新器已下载好新版或正在后台下载，优先展示在线下载进度/就绪态
   if (official && official.ok && official.status === 'up_to_date') {
     const validDl = validateOfficialInstallerPath(
-      downloadedOfficialUpdate.installerPath || activeUpdaterContext?.autoUpdater?.installerPath || ''
+      downloadedOfficialUpdate.installerPath ||
+      activeUpdaterContext?.autoUpdater?.installerPath ||
+      activeUpdaterContext?.autoUpdater?.downloadedUpdateHelper?.file ||
+      ''
     );
     const dlVer = downloadedOfficialUpdate.version || (onlineRes && onlineRes.version) || '';
     const liveState = activeUpdaterContext?.getLastState?.();
