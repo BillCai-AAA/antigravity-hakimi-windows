@@ -511,6 +511,27 @@
     'data-fs-path',
   ];
 
+  const IGNORED_PATH_ATTRS = new Set([
+    'data-active-file-uri',
+    'data-group-key',
+  ]);
+
+  const CODE_CONTENT_LOCATE_EXCLUDE_SEL = [
+    '.file-viewer-root',
+    '.code-line',
+    '.line-content',
+    '.code-block',
+    '.md-code-surface',
+    'pre',
+    '.cm-editor',
+    '.monaco-editor',
+    '[data-diff-type]',
+    '[data-line-number]',
+    '[data-line-start]',
+    '[data-testid="comment-box-row"]',
+    '[data-testid="comment-thread-row"]',
+  ].join(', ');
+
   function extractFromDomAttributes(node) {
     if (!node || !node.getAttribute) return '';
     for (const attr of STD_PATH_ATTRS) {
@@ -523,7 +544,7 @@
     if (node.attributes && node.attributes.length) {
       for (const attr of node.attributes) {
         if (!attr || !attr.name || !attr.name.startsWith('data-') || !attr.value) continue;
-        if (STD_PATH_ATTRS.includes(attr.name)) continue;
+        if (STD_PATH_ATTRS.includes(attr.name) || IGNORED_PATH_ATTRS.has(attr.name)) continue;
         const hit = normalizeCandidatePath(attr.value);
         if (hit) return hit;
       }
@@ -534,12 +555,24 @@
   function extractLocalPathWithAnchor(el) {
     if (!el || isInsideHakimiUi(el)) return null;
 
-    // 向上检查 6 层祖先（精准覆盖 <a> 文件链接、带路径属性的元素与行内路径文本）
     let cur = el.nodeType === 1 ? el : el.parentElement;
+    // 排除右侧栏代码查看器 / Diff 正文 / 日志行 / Markdown 代码块内部，避免浏览代码时每行都弹出“定位”
+    if (!cur || cur.closest(CODE_CONTENT_LOCATE_EXCLUDE_SEL)) return null;
+
+    // 向上检查 6 层祖先（精准覆盖 <a> 文件链接、文件标题栏/变更行/路径芯片与行内路径文本）
     for (let depth = 0; cur && depth < 6 && cur !== document.body; depth++, cur = cur.parentElement) {
+      // 跳过代码/Diff 分组大容器本身，保留其内部的 FileTitle / 变更行 / 面包屑定位能力
+      if (cur.hasAttribute('data-group-key') || cur.hasAttribute('data-active-file-uri')) continue;
+      if (cur.matches && cur.matches(CODE_CONTENT_LOCATE_EXCLUDE_SEL)) break;
+
       // 1) 标准 DOM 属性（href / title / aria-label / data-*）
       const fromAttr = extractFromDomAttributes(cur);
       if (fromAttr) {
+        if (cur.tagName !== 'A') {
+          const rect = cur.getBoundingClientRect();
+          // 真正的路径项（文件芯片、文件标题栏、变更行、面包屑）高度紧凑；排除整块面板/大容器误判
+          if (rect.height <= 0 || rect.height > 72) continue;
+        }
         return { path: fromAttr, anchor: cur };
       }
       // 2) 行内 <code> 或 <a> 中的完整本地路径文本（排除大代码块）
@@ -638,15 +671,31 @@
 
   /* ---------------- 2. 代码块一键运行（兼容官方顶部语言栏卡片 + 通用 <pre>） ---------------- */
 
-  function extractCleanTextExcludingInjected(node) {
+  function extractCleanTextExcludingInjected(node, preserveLineIndent = false) {
     if (!node) return '';
     const clone = node.cloneNode(true);
     for (const b of clone.querySelectorAll(`[${RUN_BTN_ATTR}]`)) b.remove();
-    return String(clone.textContent || '').trim();
+    const raw = String(clone.textContent || '');
+    return preserveLineIndent ? raw.replace(/\r?\n/g, '') : raw.trim();
   }
 
   function extractCodeBodyFromCard(card, headerRow) {
-    // 1) 优先从 <pre> / <code> / CodeMirror 正文节点读取（严格剥离注入按钮文本，P2-04）
+    // 1) 官方 CodeBlock（.md-code-surface / .code-block）逐行渲染在 .line-content 中：
+    //    按行拼接并保留每行前导缩进，避免多行代码粘连成一行或丢失 Python 缩进，也排除行号列
+    const lineEls = [...card.querySelectorAll('.line-content, .cm-line')].filter(
+      (n) =>
+        (!headerRow || !headerRow.contains(n)) &&
+        !n.hasAttribute(RUN_BTN_ATTR) &&
+        !n.querySelector('.line-content')
+    );
+    if (lineEls.length > 0) {
+      const joined = lineEls
+        .map((n) => extractCleanTextExcludingInjected(n, true))
+        .join('\n')
+        .replace(/^\n+|\n+$/g, '');
+      if (joined.trim()) return joined;
+    }
+    // 2) 优先从嵌套 <pre> / <code> / CodeMirror 正文节点读取（严格剥离注入按钮文本，P2-04）
     const codeNodes = [...card.querySelectorAll('pre, code, .cm-content')].filter(
       (n) => (!headerRow || !headerRow.contains(n)) && !n.hasAttribute(RUN_BTN_ATTR)
     );
@@ -655,7 +704,7 @@
       const txt = extractCleanTextExcludingInjected(primary);
       if (txt) return txt;
     }
-    // 2) 兼容官方非 <pre> 代码块卡片（逐行 <div> 渲染）：只读 body 子节点，严禁读取列表/正文段落
+    // 3) 兼容其它非 <pre> 代码块卡片（逐行 <div> 渲染）：只读 body 子节点，严禁读取列表/正文段落
     const lines = [];
     for (const child of card.children) {
       if (child === headerRow || child.contains(headerRow)) continue;
@@ -755,12 +804,25 @@
     return String(clone.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
+  function getVisibleButtonLabel(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    // 官方顶栏图标使用 Google Symbols 字体（如 alternate_email / content_copy），
+    // 其 textContent 为 12~15 字符的图标名而非真实按钮文案，必须先剥离图标节点再判长度
+    for (const icon of clone.querySelectorAll(
+      '.google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, .codicon, svg'
+    )) {
+      icon.remove();
+    }
+    return String(clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
   function findCodeHeaderButtons(headerRow, langRect) {
     return [...headerRow.querySelectorAll('button, [role="button"]')].filter((b) => {
       if (b.hasAttribute(RUN_BTN_ATTR) || !isVisible(b)) return false;
       if (b.tagName === 'A' || b.closest('a[href]')) return false;
-      // 代码块顶栏操作按钮（@ / 复制 / 换行等）要么纯图标无文字，要么极短操作名；绝非 README.md 这类文件芯片
-      const txt = String(b.textContent || '').trim();
+      // 代码块顶栏操作按钮（@ / 复制 / 换行等）剥离图标字形后要么无文字，要么极短操作名；绝非 README.md 这类文件芯片
+      const txt = getVisibleButtonLabel(b);
       if (txt.length > 10 || /\.[a-z0-9]{1,6}$/i.test(txt)) return false;
       // 操作按钮必须位于左侧语言标签的右侧
       if (langRect && langRect.right > 0) {
@@ -786,6 +848,21 @@
     return true;
   }
 
+  function attachRunButtonToCardHeader(card, headerRow, rawLang, headerBtns, dark, fallbackCode) {
+    const runner = RUNNABLE_LANGS.get(rawLang);
+    if (!runner) return false;
+    const firstActionBtn = headerBtns[0];
+    const btnGroup = firstActionBtn.parentElement || headerRow;
+    const runBtn = createInlineHeaderRunButton(dark, () => ({
+      runner,
+      code: extractCodeBodyFromCard(card, headerRow) || fallbackCode,
+    }));
+    if (btnGroup === headerRow) runBtn.style.marginLeft = 'auto';
+    btnGroup.insertBefore(runBtn, firstActionBtn);
+    card.setAttribute(CARD_MARK_ATTR, '1');
+    return true;
+  }
+
   function decorateCodeBlocks() {
     if (!flags.codeBlockRunner) {
       for (const btn of document.querySelectorAll(`[${RUN_BTN_ATTR}]`)) btn.remove();
@@ -795,13 +872,44 @@
 
     const dark = detectDarkTheme();
 
-    // 通道 1（主力）：兼容官方代码块卡片顶栏（左 powershell/cmd/python/node，右 @ 与复制图标按钮；不限定正文是否为 <pre>）
-    // 同时以五重结构守卫彻底杜绝正文列表项与文件链接芯片误判
+    // 通道 1a（主力精准匹配）：官方 Markdown 代码块卡片 .md-code-surface（外层会被 <pre> 包裹）
+    for (const card of document.querySelectorAll('.md-code-surface')) {
+      if (isInsideHakimiUi(card)) continue;
+      if (card.hasAttribute(CARD_MARK_ATTR) || card.querySelector(`[${RUN_BTN_ATTR}]`)) continue;
+      if (!isVisible(card)) continue;
+
+      const headerRow = card.children[0];
+      if (!isLikelyOfficialCodeCard(card, headerRow)) continue;
+
+      const langEl = headerRow.children[0];
+      if (!langEl || langEl.children.length > 0) continue;
+      const rawLang = String(langEl.textContent || '').trim().toLowerCase();
+      if (!rawLang || rawLang.length > 16) continue;
+
+      if (!RUNNABLE_LANGS.has(rawLang)) {
+        // 明确标注为非可执行语言（如 bash/json/yaml）的官方卡片：标记后不再进入兜底通道
+        card.setAttribute(CARD_MARK_ATTR, '1');
+        continue;
+      }
+
+      const lr = langEl.getBoundingClientRect();
+      const headerBtns = findCodeHeaderButtons(headerRow, lr);
+      if (headerBtns.length < 1) continue;
+
+      const codeText = extractCodeBodyFromCard(card, headerRow);
+      if (!codeText || codeText.length > 20000) continue;
+
+      attachRunButtonToCardHeader(card, headerRow, rawLang, headerBtns, dark, codeText);
+    }
+
+    // 通道 1b（通用顶栏匹配）：兼容未来改名或其它非 .md-code-surface 顶部语言栏卡片
+    // 注意：官方卡片外层会被 <pre> 包裹，不能把祖先 <pre> 当成排除条件，改为排除代码正文节点（code/.code-block/.line-content/.cm-content）
     const leafCandidates = document.querySelectorAll('span, div, label');
     for (const el of leafCandidates) {
       if (el.children.length > 0) continue;
       if (isInsideHakimiUi(el)) continue;
-      if (el.closest('button, a, [role="button"], pre, code')) continue;
+      if (el.closest(`[${CARD_MARK_ATTR}]`)) continue;
+      if (el.closest('button, a, [role="button"], code, .code-block, .line-content, .cm-content')) continue;
       const rawLang = String(el.textContent || '').trim().toLowerCase();
       if (!rawLang || rawLang.length > 16 || !RUNNABLE_LANGS.has(rawLang)) continue;
       if (!isVisible(el)) continue;
@@ -830,16 +938,7 @@
         const codeText = extractCodeBodyFromCard(card, headerRow);
         if (!codeText || codeText.length > 20000) break;
 
-        const runner = RUNNABLE_LANGS.get(rawLang);
-        const firstActionBtn = headerBtns[0];
-        const btnGroup = firstActionBtn.parentElement || headerRow;
-        const runBtn = createInlineHeaderRunButton(dark, () => ({
-          runner,
-          code: extractCodeBodyFromCard(card, headerRow) || codeText,
-        }));
-        if (btnGroup === headerRow) runBtn.style.marginLeft = 'auto';
-        btnGroup.insertBefore(runBtn, firstActionBtn);
-        card.setAttribute(CARD_MARK_ATTR, '1');
+        attachRunButtonToCardHeader(card, headerRow, rawLang, headerBtns, dark, codeText);
         break;
       }
     }
@@ -848,7 +947,12 @@
     const pres = document.querySelectorAll('pre');
     for (const pre of pres) {
       if (isInsideHakimiUi(pre)) continue;
-      if (pre.closest(`[${CARD_MARK_ATTR}]`) || pre.querySelector(`[${RUN_BTN_ATTR}]`)) continue;
+      if (
+        pre.closest(`[${CARD_MARK_ATTR}]`) ||
+        pre.querySelector(`[${CARD_MARK_ATTR}], [${RUN_BTN_ATTR}], .md-code-surface`)
+      ) {
+        continue;
+      }
       if (!isVisible(pre)) continue;
 
       const codeEl = pre.querySelector('code') || pre;
