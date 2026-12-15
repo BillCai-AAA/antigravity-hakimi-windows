@@ -1015,12 +1015,34 @@ ipcMain.handle('hakimi-win:compact-input', async (event) => {
 
 // ---------------- 阶段 4：Windows 多账号冷切换 ----------------
 
+async function probeLiveAccountInfo(timeoutMs = 1000) {
+  const lsMod = getLanguageServerModuleSafe();
+  const baseUrl = lsMod?.getLsBaseUrl?.() || '';
+  if (!baseUrl) return { email: '', planName: '' };
+  try {
+    const snap = await Promise.race([
+      fetchQuotaSnapshot({
+        getLsBaseUrl: () => lsMod?.getLsBaseUrl?.() || '',
+        getLsCsrfToken: () => lsMod?.getLsCsrfToken?.() || '',
+      }),
+      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    return {
+      email: String((snap && snap.email) || '').trim(),
+      planName: String((snap && snap.planName) || '').trim(),
+    };
+  } catch {
+    return { email: '', planName: '' };
+  }
+}
+
 ipcMain.handle('hakimi:accounts-list', async (event) => {
   requireLocalHub(event);
   if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
     return { activeId: '', accounts: [], lastError: '' };
   }
-  return await syncActiveAccountStatus(dataDir);
+  const liveInfo = await probeLiveAccountInfo(800);
+  return await syncActiveAccountStatus(dataDir, { liveEmail: liveInfo.email });
 });
 
 ipcMain.handle('hakimi:accounts-save-current', async (event, payload) => {
@@ -1031,26 +1053,18 @@ ipcMain.handle('hakimi:accounts-save-current', async (event, payload) => {
   if (currentConfig?.modules?.accountSwitcher === false) {
     throw new Error('多账号冷切换功能已在哈基米设置中关闭');
   }
-  const lsMod = getLanguageServerModuleSafe();
-  let planName = '';
-  let email = readCurrentIdentityFromProfile(dataDir);
-  try {
-    const snap = await Promise.race([
-      fetchQuotaSnapshot({
-        getLsBaseUrl: () => lsMod?.getLsBaseUrl?.() || '',
-        getLsCsrfToken: () => lsMod?.getLsCsrfToken?.() || '',
-      }),
-      new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
-    ]);
-    if (snap && snap.planName) planName = snap.planName;
-    if (snap && snap.email && !email) email = snap.email;
-  } catch {}
+  const profileEmail = readCurrentIdentityFromProfile(dataDir);
+  const liveInfo = await probeLiveAccountInfo(1200);
+  const liveEmail = liveInfo.email;
+  // 优先采信实时 language_server 返回的已认证邮箱，避免与官方端共用凭据槽位时被隔离 app_storage.json 的过期邮箱误导
+  const email = liveEmail || profileEmail;
   return await saveCurrentAccount(dataDir, {
     name: payload && payload.name,
     overwriteId: payload && payload.overwriteId,
-    planName: (payload && payload.planName) || planName,
+    planName: (payload && payload.planName) || liveInfo.planName,
     // 身份信息仅从主进程本机状态采集，不采信渲染层传入的邮箱（P0-04）
     email,
+    identityVerifiedLive: Boolean(liveEmail),
   });
 });
 
@@ -1132,6 +1146,7 @@ ipcMain.handle('hakimi:accounts-switch', async (event, targetId) => {
     throw new Error('检测到本机官方 Antigravity 客户端正在运行或进程状态异常，请先完全退出官方客户端再执行冷切换。');
   }
 
+  const liveInfo = await probeLiveAccountInfo(1000);
   const copyDir = getCopyDir();
   await spawnColdSwitch({
     dataDir,
@@ -1139,6 +1154,7 @@ ipcMain.handle('hakimi:accounts-switch', async (event, targetId) => {
     officialDir,
     targetId: safeTargetId,
     originalHome,
+    liveEmail: liveInfo.email,
   });
   setTimeout(() => {
     try {
