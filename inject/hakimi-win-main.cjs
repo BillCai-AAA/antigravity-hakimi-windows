@@ -205,27 +205,57 @@ function validateOfficialInstallerPath(rawPath) {
   }
 }
 
+function quoteWinArg(arg) {
+  const s = String(arg ?? '');
+  if (!s) return '""';
+  if (!/[\s"&|<>^()]/.test(s)) return s;
+  return '"' + s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+
 /**
- * 在 Windows 11 上直接用 detached:true 拉起 powershell.exe 会触发控制台接管导致子进程以退出码 0 提前结束；
- * 改由独立 node 进程（detached:true）以同步参数数组方式桥接拉起 powershell.exe，既彻底避免含空格/中文路径拼串，
- * 又确保在主应用 app.quit() 后脚本仍稳定存活且不占用副本目录文件句柄。
+ * 拉起独立存活于主进程之外的 PowerShell 进程：
+ * - windowsHide === false（同步升级 / 代码块运行）：经隐藏 PowerShell 调用 Start-Process 启动原生可见控制台，
+ *   确保 [Console]::IsOutputRedirected = False，全部彩色进度与交互输出实时显示在终端窗口（绝不黑屏空白），
+ *   参数经环境变量与 Win32 引号规则安全传递（原生兼容空格与中文路径）。
+ * - windowsHide === true：经独立 detached node 进程同步桥接拉起隐藏 powershell.exe，规避 Windows 11 提前退出码 0 缺陷。
  */
-const DETACHED_PS_BRIDGE_CODE =
+const DETACHED_PS_HIDDEN_BRIDGE_CODE =
   "const {spawnSync}=require('node:child_process');" +
-  "const hide=process.argv[3]==='1';" +
-  "const r=spawnSync('powershell.exe',JSON.parse(process.argv[1]),{cwd:process.argv[2],stdio:hide?'ignore':'inherit',windowsHide:hide});" +
+  "const r=spawnSync('powershell.exe',JSON.parse(process.argv[1]),{cwd:process.argv[2],stdio:'ignore',windowsHide:true});" +
   "process.exit(r.status===null?1:r.status);";
 
 function spawnDetachedPowerShell(psArgs, { cwd, env, windowsHide = false }) {
+  if (!windowsHide) {
+    const argLine = psArgs.map(quoteWinArg).join(' ');
+    return spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "Start-Process -FilePath 'powershell.exe' -WorkingDirectory $env:HAKIMI_BRIDGE_CWD -ArgumentList $env:HAKIMI_BRIDGE_ARGS",
+      ],
+      {
+        cwd,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: {
+          ...env,
+          HAKIMI_BRIDGE_CWD: cwd,
+          HAKIMI_BRIDGE_ARGS: argLine,
+        },
+      }
+    );
+  }
   const nodeBin = process.env.HAKIMI_NODE || 'node';
   return spawn(
     nodeBin,
-    ['-e', DETACHED_PS_BRIDGE_CODE, JSON.stringify(psArgs), cwd, windowsHide ? '1' : '0'],
+    ['-e', DETACHED_PS_HIDDEN_BRIDGE_CODE, JSON.stringify(psArgs), cwd],
     {
       cwd,
       detached: true,
       stdio: 'ignore',
-      windowsHide: Boolean(windowsHide),
+      windowsHide: true,
       env,
     }
   );
@@ -502,9 +532,9 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
       },
     });
     let spawnErr = null;
-    let earlyExitCode = null;
+    let launcherExitCode = null;
     child.on('error', (e) => { spawnErr = e; });
-    child.on('exit', (code) => { earlyExitCode = code; });
+    child.on('exit', (code) => { launcherExitCode = code; });
 
     const deadline = Date.now() + 12000;
     let started = false;
@@ -514,8 +544,9 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
         started = true;
         break;
       }
-      if (earlyExitCode !== null) {
-        throw new Error(`同步脚本启动后提前退出（退出码 ${earlyExitCode}）`);
+      // Start-Process 启动器正常返回 0 后独立控制台窗口已拉起，继续等待脚本写入 readyFile；仅非 0 视为启动失败
+      if (launcherExitCode !== null && launcherExitCode !== 0) {
+        throw new Error(`同步脚本启动器异常退出（退出码 ${launcherExitCode}）`);
       }
       await new Promise((r) => setTimeout(r, 120));
     }
@@ -524,7 +555,7 @@ async function launchUpdateScriptAndQuit(installerPath, killLanguageServer, util
       try { child.kill(); } catch {}
       throw new Error('等待同步脚本就绪超时，未退出当前应用');
     }
-    child.unref();
+    try { child.unref(); } catch {}
   } catch (e) {
     try { if (fs.existsSync(readyFile)) fs.unlinkSync(readyFile); } catch {}
     await showDialogOnHub(utilsMod, {

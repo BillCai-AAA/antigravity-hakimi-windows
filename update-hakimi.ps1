@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'Antigravity 哈基米 · 自动同步升级' } catch {}
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
