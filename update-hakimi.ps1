@@ -100,7 +100,7 @@ function Relaunch-Hakimi() {
     if (-not (Test-Path -LiteralPath $exe)) { return }
     Good "正在重新启动 Antigravity 哈基米..."
     try {
-        Start-Process -FilePath "explorer.exe" -ArgumentList @($exe) | Out-Null
+        Start-Process -FilePath "explorer.exe" -ArgumentList ('"' + $exe + '"') | Out-Null
     } catch {
         Warn ("通过资源管理器启动失败: " + $_.Exception.Message)
     }
@@ -167,8 +167,15 @@ function Invoke-NpmInstallDeps() {
 function Stop-Here([string]$t, [switch]$RelaunchOnFail) {
     Warn $t
     Write-Host ''
+    try {
+        $errLog = Join-Path $dataDir "last-update-error.txt"
+        New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+        [System.IO.File]::WriteAllText($errLog, ("[" + (Get-Date).ToString("o") + "] " + $t + "`n"), $utf8NoBom)
+    } catch {}
     if ($RelaunchOnFail) {
         Relaunch-Hakimi
+    } elseif ($AutoRelaunch) {
+        Start-Sleep -Seconds 5
     }
     exit 1
 }

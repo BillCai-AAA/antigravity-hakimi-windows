@@ -1528,12 +1528,17 @@ ipcMain.handle('hakimi:run-code-block', async (event, { runner, code, cwd }) => 
       }
     );
     let spawnErr = null;
+    let launcherExitCode = null;
     child.on('error', (e) => { spawnErr = e; });
-    await new Promise((r) => setTimeout(r, 150));
+    child.on('exit', (code) => { launcherExitCode = code; });
+    await new Promise((r) => setTimeout(r, 300));
     if (spawnErr) {
       throw spawnErr;
     }
-    child.unref();
+    if (launcherExitCode !== null && launcherExitCode !== 0) {
+      throw new Error(`终端启动器异常退出（退出码 ${launcherExitCode}）`);
+    }
+    try { child.unref(); } catch {}
     return { ok: true };
   } catch (e) {
     try { if (scriptPath && fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath); } catch {}

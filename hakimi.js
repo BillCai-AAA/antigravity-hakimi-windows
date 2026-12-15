@@ -625,7 +625,7 @@ function cmdBuild() {
 function isAppRunning() {
   const norm = path.resolve(COPY).replace(/[\\/]+$/, '') + '\\';
   const esc = "'" + norm.toLowerCase().replace(/'/g, "''") + "'";
-  const ps = `$p = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith(${esc}) }); Write-Output $p.Count`;
+  const ps = `$ErrorActionPreference='Stop'; try { $p = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith(${esc}) }); Write-Output $p.Count } catch { exit 1 }`;
   const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
   if (r.status !== 0) return true; // 保守起见，进程状态无法确认时拒绝覆盖
   const count = parseInt(String(r.stdout || '').trim(), 10);

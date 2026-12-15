@@ -1240,7 +1240,7 @@ function Relaunch-Hakimi() {
     Write-SwitchLog "Relaunching application..."
     Start-Sleep -Milliseconds 600
     try {
-        Start-Process -FilePath 'explorer.exe' -ArgumentList @($ExePath) | Out-Null
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $ExePath + '"') | Out-Null
     } catch {
         Write-SwitchLog "explorer.exe launch failed."
     }
