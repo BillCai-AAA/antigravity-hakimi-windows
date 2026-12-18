@@ -355,8 +355,19 @@ public static class HakimiWinVault {
     }
 
     public static void DeleteByFilters(string[] filters) {
+        DeleteExceptTargets(filters, null);
+    }
+
+    public static void DeleteExceptTargets(string[] filters, string[] keepTargets) {
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (keepTargets != null) {
+            foreach (var k in keepTargets) {
+                if (!string.IsNullOrEmpty(k)) keep.Add(k);
+            }
+        }
         var existing = ExportByFilters(filters);
         foreach (var rec in existing) {
+            if (keep.Contains(rec.TargetName)) continue;
             if (!CredDelete(rec.TargetName, rec.Type == 0 ? 1u : rec.Type, 0)) {
                 int err = Marshal.GetLastWin32Error();
                 if (err != 1168) { // ERROR_NOT_FOUND 允许跳过
@@ -725,33 +736,34 @@ if ($VaultFile) {
     if (-not $obj) { throw "目标账号加密保险库内容损坏" }
 }
 
-[HakimiWinVault]::DeleteByFilters($Filters)
+$restoredCreds = 0
+$restoredFiles = 0
+$keepTargets = @()
+if ($obj -and $obj.credentials) {
+    foreach ($c in @($obj.credentials)) {
+        $rec = New-Object HakimiWinVault+CredRecord
+        $rec.TargetName = [string]$c.targetName
+        $rec.UserName = [string]$c.userName
+        $rec.Comment = [string]$c.comment
+        $rec.TargetAlias = [string]$c.targetAlias
+        $rec.Type = [uint32]$c.type
+        $rec.Persist = [uint32]$c.persist
+        $rec.BlobBase64 = [string]$c.blobBase64
+        [HakimiWinVault]::WriteRecord($rec)
+        if ($rec.TargetName) { $keepTargets += $rec.TargetName }
+        $restoredCreds++
+    }
+}
+[HakimiWinVault]::DeleteExceptTargets($Filters, [string[]]$keepTargets)
 foreach ($name in @(${lsFilesPs})) {
     $p = Join-Path $LsDir $name
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 }
-
-$restoredCreds = 0
-$restoredFiles = 0
 if ($obj) {
-    if ($obj.credentials) {
-        foreach ($c in $obj.credentials) {
-            $rec = New-Object HakimiWinVault+CredRecord
-            $rec.TargetName = [string]$c.targetName
-            $rec.UserName = [string]$c.userName
-            $rec.Comment = [string]$c.comment
-            $rec.TargetAlias = [string]$c.targetAlias
-            $rec.Type = [uint32]$c.type
-            $rec.Persist = [uint32]$c.persist
-            $rec.BlobBase64 = [string]$c.blobBase64
-            [HakimiWinVault]::WriteRecord($rec)
-            $restoredCreds++
-        }
-    }
     if ($obj.smallFiles) {
         New-Item -ItemType Directory -Force -Path $LsDir | Out-Null
         $allowedLs = @(${lsFilesPs})
-        foreach ($f in $obj.smallFiles) {
+        foreach ($f in @($obj.smallFiles)) {
             if ($f.scope -eq 'profile') { continue }
             $fname = [string]$f.name
             if ($allowedLs -notcontains $fname) { continue }
@@ -811,7 +823,15 @@ function listAccounts(dataDir) {
  */
 async function saveCurrentAccount(
   dataDir,
-  { name, planName = '', email = '', overwriteId = '', targetFilters = TARGET_FILTERS, requireCredentials = true } = {}
+  {
+    name,
+    planName = '',
+    email = '',
+    identityVerifiedLive = false,
+    overwriteId = '',
+    targetFilters = TARGET_FILTERS,
+    requireCredentials = true,
+  } = {}
 ) {
   return withAccountLock(async () => {
     if (coldSwitchInProgress) {
@@ -859,9 +879,9 @@ async function saveCurrentAccount(
         throw new Error('目标账号槽位在保存期间已被移除，已中止覆盖。');
       }
 
-      const rawIdentity = String(email || '').trim() || readCurrentIdentityFromProfile(dataDir);
-      const masked = maskEmail(rawIdentity);
-      const identityHash = hashIdentity(rawIdentity);
+      const isLiveVerified = Boolean(identityVerifiedLive && String(email || '').trim());
+      let rawIdentity = String(email || '').trim() || readCurrentIdentityFromProfile(dataDir);
+      let identityHash = hashIdentity(rawIdentity);
 
       const matchedTargets = Array.isArray(meta.matchedTargets)
         ? meta.matchedTargets
@@ -869,6 +889,17 @@ async function saveCurrentAccount(
           ? [String(meta.matchedTargets)]
           : [];
       const newFp = String(meta.fingerprint || '');
+
+      // 若邮箱仅来自隔离目录中可能过期的 app_storage.json，且其身份哈希归属另一槽位而实时凭据指纹已变化，
+      // 说明官方客户端可能已切换至新号，新建槽位时绝不沿用旧账号的过期邮箱
+      if (!isOverwrite && !isLiveVerified && identityHash) {
+        const staleOwner = idx.accounts.find((a) => a.identityHash && a.identityHash === identityHash);
+        if (staleOwner && staleOwner.fingerprint && newFp && staleOwner.fingerprint !== newFp) {
+          rawIdentity = '';
+          identityHash = '';
+        }
+      }
+      const masked = maskEmail(rawIdentity);
 
       // 防串号核验（P0-04）：
       // 1) 实时凭据指纹或身份哈希属于其他已存槽位 -> 拦截
@@ -899,10 +930,11 @@ async function saveCurrentAccount(
         );
       }
       // 2) 区分「同一账号 OAuth 令牌自动续期」与「跨账号串号」：
-      // 仅当主进程本机实测采集到的非空身份哈希与目标槽位已记录的 identityHash 严格一致（且不命中其他已存槽位）时，
-      // 允许更新同一槽位快照并同步最新 fingerprint；否则只要指纹变化即严格拦截。
+      // 仅当经实时 language_server 验证的在线身份哈希与目标槽位已记录的 identityHash 严格一致（且不命中其他已存槽位）时，
+      // 才允许在凭据指纹变化的情况下刷新同一槽位；绝不单凭隔离目录里可能过期的 app_storage.json 放行指纹变化覆盖。
       const sameVerifiedIdentity = Boolean(
         isOverwrite &&
+        isLiveVerified &&
         identityHash &&
         existingTarget.identityHash &&
         existingTarget.identityHash === identityHash &&
@@ -1064,7 +1096,7 @@ function clearActiveAccount(dataDir) {
 /**
  * 核验当前实时登录身份是否仍与 activeId 匹配；全程纳入互斥并在提交前二次比对 activeId，防止过期探测清空新保存的账号（P0-04 + P1-A）
  */
-async function syncActiveAccountStatus(dataDir, { targetFilters = TARGET_FILTERS } = {}) {
+async function syncActiveAccountStatus(dataDir, { targetFilters = TARGET_FILTERS, liveEmail = '' } = {}) {
   return withAccountLock(async () => {
     if (coldSwitchInProgress) return listAccounts(dataDir);
     const idx = readIndex(dataDir);
@@ -1078,21 +1110,28 @@ async function syncActiveAccountStatus(dataDir, { targetFilters = TARGET_FILTERS
     }
     try {
       const live = await probeCurrentCredentialFingerprint(targetFilters);
-      const liveIdHash = hashIdentity(readCurrentIdentityFromProfile(dataDir));
+      const liveVerifiedIdHash = hashIdentity(liveEmail);
+      const profileIdHash = hashIdentity(readCurrentIdentityFromProfile(dataDir));
+      const effectiveIdHash = liveVerifiedIdHash || profileIdHash;
       const loggedOut = live.ok && live.credentialCount === 0;
       const fpChanged = Boolean(activeAcc.fingerprint && live.fingerprint && live.fingerprint !== activeAcc.fingerprint);
-      const identityChanged = Boolean(liveIdHash && activeAcc.identityHash && liveIdHash !== activeAcc.identityHash);
+      const identityChanged = Boolean(
+        (effectiveIdHash && activeAcc.identityHash && effectiveIdHash !== activeAcc.identityHash) ||
+        (liveVerifiedIdHash && profileIdHash && liveVerifiedIdHash !== profileIdHash)
+      );
       const switchedToOtherFp = Boolean(
         live.fingerprint && idx.accounts.some((a) => a.id !== activeAcc.id && a.fingerprint === live.fingerprint)
       );
       const switchedToOtherId = Boolean(
-        liveIdHash && idx.accounts.some((a) => a.id !== activeAcc.id && a.identityHash === liveIdHash)
+        effectiveIdHash && idx.accounts.some((a) => a.id !== activeAcc.id && a.identityHash === effectiveIdHash)
       );
+      // 仅当实时 language_server 返回的在线身份与当前槽位一致时才容忍 OAuth 续期引起的指纹变动；
+      // 绝不凭隔离目录的过期 app_storage.json 忽略凭据指纹变化
       const sameVerifiedIdentity = Boolean(
-        liveIdHash &&
+        liveVerifiedIdHash &&
         activeAcc.identityHash &&
-        liveIdHash === activeAcc.identityHash &&
-        !switchedToOtherId
+        liveVerifiedIdHash === activeAcc.identityHash &&
+        !idx.accounts.some((a) => a.id !== activeAcc.id && a.identityHash === liveVerifiedIdHash)
       );
       if (loggedOut || identityChanged || switchedToOtherFp || switchedToOtherId || (fpChanged && !sameVerifiedIdentity)) {
         const latestIdx = readIndex(dataDir);
@@ -1163,6 +1202,7 @@ function buildColdSwitchScript({
   prevActiveId,
   prevExpectedFingerprint = '',
   prevExpectedIdentityHash = '',
+  preShutdownVerifiedFingerprint = '',
   otherFingerprints = [],
   otherIdentityHashes = [],
   readyFile = '',
@@ -1202,6 +1242,7 @@ $TargetId        = ${psSingleQuote(targetId)}
 $PrevActiveId    = ${psSingleQuote(prevActiveId)}
 $PrevExpectedFp  = ${psSingleQuote(prevExpectedFingerprint)}
 $PrevExpectedId  = ${psSingleQuote(prevExpectedIdentityHash)}
+$PreShutdownVerifiedFp = ${psSingleQuote(preShutdownVerifiedFingerprint)}
 $OtherFps        = [string[]]@(${otherFpsPs})
 $OtherIds        = [string[]]@(${otherIdsPs})
 $RunId           = ${psSingleQuote(effRunId)}
@@ -1325,18 +1366,36 @@ function Load-AndVerifyVault([string]$VaultPath, [bool]$AllowEmpty = $false) {
     return $obj
 }
 
-function Apply-VerifiedObjToLive($obj) {
-    [HakimiWinVault]::DeleteByFilters($Filters)
-    foreach ($name in $LsFiles) {
-        $p = Join-Path $LsDir $name
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }
+function Remove-FileWithRetry([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath)) { return }
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge 4) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
-    if (Test-Path -LiteralPath $LsDir) {
-        Get-ChildItem -LiteralPath $LsDir -Filter 'keyring-marker-*' -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
+}
+
+function Write-BytesWithRetry([string]$FilePath, [byte[]]$Bytes) {
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllBytes($FilePath, $Bytes)
+            return
+        } catch {
+            if ($attempt -ge 4) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
-    if (-not $obj) { return }
+}
+
+function Apply-VerifiedObjToLive($obj, [switch]$IsRollback) {
+    # 1) 优先覆盖写入目标 Windows 系统凭据，再仅删除不在目标集合内的多余旧凭据，避免先清空凭据后因辅助文件被锁导致凭据归零
     $expectedCreds = @()
-    if ($obj.credentials) {
+    $keepTargets = @()
+    if ($obj -and $obj.credentials) {
         foreach ($c in @($obj.credentials)) {
             $rec = New-Object HakimiWinVault+CredRecord
             $rec.TargetName = [string]$c.targetName
@@ -1348,28 +1407,12 @@ function Apply-VerifiedObjToLive($obj) {
             $rec.BlobBase64 = [string]$c.blobBase64
             [HakimiWinVault]::WriteRecord($rec)
             $expectedCreds += $rec
+            if ($rec.TargetName) { $keepTargets += $rec.TargetName }
         }
     }
-    if ($obj.smallFiles) {
-        New-Item -ItemType Directory -Force -Path $LsDir | Out-Null
-        foreach ($f in @($obj.smallFiles)) {
-            if ($f.scope -eq 'profile') { continue }
-            $fname = [string]$f.name
-            if ($f.scope -eq 'ls-marker') {
-                if ($fname -notmatch '^keyring-marker-[a-zA-Z0-9._-]+$') { continue }
-            } elseif ($LsFiles -notcontains $fname) {
-                continue
-            }
-            [System.IO.File]::WriteAllBytes((Join-Path $LsDir $fname), [Convert]::FromBase64String([string]$f.contentBase64))
-        }
-    }
-    if ($null -ne $obj.onboardingJson) {
-        $mergedOk = [HakimiWinVault]::MergeOnboardingJson((Join-Path $ProfileDir 'app_storage.json'), [string]$obj.onboardingJson)
-        if (-not $mergedOk) {
-            throw "同步 app_storage.json 登录引导字段失败"
-        }
-    }
-    # 回读验证写入后的凭据（含 0 凭据未登录态回滚校验），确保真正落盘一致（P0-05）
+    [HakimiWinVault]::DeleteExceptTargets($Filters, [string[]]$keepTargets)
+
+    # 2) 回读验证写入后的系统凭据（含 0 凭据未登录态回滚校验），确保核心凭据真正落盘一致（P0-05）
     $verifyList = [HakimiWinVault]::ExportByFilters($Filters)
     if ($expectedCreds.Count -gt 0) {
         if ($verifyList.Count -lt $expectedCreds.Count) {
@@ -1387,6 +1430,62 @@ function Apply-VerifiedObjToLive($obj) {
             throw "零凭据状态恢复后仍检测到残留系统凭据"
         }
     }
+
+    # 3) 清理并恢复辅助小文件与 app_storage.json 引导字段（带重试；回滚模式下隔离辅助文件占用异常，绝不阻断凭据恢复）
+    $auxWarnings = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $LsFiles) {
+        $p = Join-Path $LsDir $name
+        try {
+            Remove-FileWithRetry $p
+        } catch {
+            if ($IsRollback) { $auxWarnings.Add("remove " + $name + ": " + $_.Exception.GetType().Name) } else { throw }
+        }
+    }
+    if (Test-Path -LiteralPath $LsDir) {
+        $markers = @(Get-ChildItem -LiteralPath $LsDir -Filter 'keyring-marker-*' -File -Force -ErrorAction SilentlyContinue)
+        foreach ($mk in $markers) {
+            try {
+                Remove-FileWithRetry $mk.FullName
+            } catch {
+                if ($IsRollback) { $auxWarnings.Add("remove " + $mk.Name + ": " + $_.Exception.GetType().Name) } else { throw }
+            }
+        }
+    }
+    if ($obj -and $obj.smallFiles) {
+        try {
+            New-Item -ItemType Directory -Force -Path $LsDir | Out-Null
+            foreach ($f in @($obj.smallFiles)) {
+                if ($f.scope -eq 'profile') { continue }
+                $fname = [string]$f.name
+                if ($f.scope -eq 'ls-marker') {
+                    if ($fname -notmatch '^keyring-marker-[a-zA-Z0-9._-]+$') { continue }
+                } elseif ($LsFiles -notcontains $fname) {
+                    continue
+                }
+                try {
+                    Write-BytesWithRetry (Join-Path $LsDir $fname) ([Convert]::FromBase64String([string]$f.contentBase64))
+                } catch {
+                    if ($IsRollback) { $auxWarnings.Add("write " + $fname + ": " + $_.Exception.GetType().Name) } else { throw }
+                }
+            }
+        } catch {
+            if ($IsRollback) { $auxWarnings.Add("prepare LsDir: " + $_.Exception.GetType().Name) } else { throw }
+        }
+    }
+    if ($obj -and $null -ne $obj.onboardingJson) {
+        try {
+            $mergedOk = [HakimiWinVault]::MergeOnboardingJson((Join-Path $ProfileDir 'app_storage.json'), [string]$obj.onboardingJson)
+            if (-not $mergedOk) {
+                throw "同步 app_storage.json 登录引导字段失败"
+            }
+        } catch {
+            if ($IsRollback) { $auxWarnings.Add("merge app_storage.json: " + $_.Exception.GetType().Name) } else { throw }
+        }
+    }
+    if ($auxWarnings.Count -gt 0) {
+        Write-SwitchLog ("WARN: Auxiliary file warnings during rollback: " + ($auxWarnings -join '; '))
+    }
+    return @($auxWarnings.ToArray())
 }
 
 try { [System.IO.File]::WriteAllText($LogFile, "", $Utf8NoBom) } catch {}
@@ -1440,32 +1539,25 @@ try {
         }
     }
 
-    # 2. 先留存本轮专属 DPAPI 回滚槽位；仅当可通过预期指纹或一致的稳定身份哈希确认仍属原槽位（且不命中其他已存槽位）时，原子复用本轮快照刷新旧槽位（零二次采集，支持 OAuth 自动续期回写）
+    # 2. 先留存本轮专属 DPAPI 回滚槽位，并判定旧槽位是否满足严格回写条件（真正落盘推迟到 Step 3 切换成功之后）：
+    #    仅当凭据指纹本身与旧槽位一致，或与关机前经实时 language_server 邮箱验证过的指纹严格一致时才允许回写，
+    #    绝不单凭隔离目录中可能过期的 app_storage.json 覆写指纹已变化的旧槽位（防串号），且排除自切
     $liveMeta = Capture-LiveToVault $RollbackFile
     $HasBackedUpThisRun = $true
-    $PrevRefreshedId = ''
-    $PrevRefreshedFp = ''
-    if ($PrevActiveId -and ($PrevExpectedFp -or $PrevExpectedId) -and $liveMeta.credentialCount -gt 0) {
+    $ShouldRefreshPrevVault = $false
+    $PrevVaultToRefresh = ''
+    if ($PrevActiveId -and ($PrevActiveId -ne $TargetId) -and ($PrevExpectedFp -or $PreShutdownVerifiedFp) -and $liveMeta.credentialCount -gt 0) {
         $prevVault = Join-Path (Join-Path $AccountsDir $PrevActiveId) 'vault.dpapi'
         if (Test-Path -LiteralPath $prevVault -PathType Leaf) {
             $liveIdHash = [HakimiWinVault]::ComputeIdentityHash((Join-Path $ProfileDir 'app_storage.json'))
             $fpMatchesPrev = ($PrevExpectedFp -and $liveMeta.fingerprint -eq $PrevExpectedFp)
+            $fpMatchesPreShutdown = ($PreShutdownVerifiedFp -and $liveMeta.fingerprint -eq $PreShutdownVerifiedFp)
             $fpHitsOther = ($liveMeta.fingerprint -and ($OtherFps -contains $liveMeta.fingerprint))
             $idHitsOther = ($liveIdHash -and ($OtherIds -contains $liveIdHash))
             $idMismatchPrev = ($PrevExpectedId -and $liveIdHash -and ($liveIdHash -ne $PrevExpectedId))
-            $idMatchesPrev = ($PrevExpectedId -and $liveIdHash -and ($liveIdHash -eq $PrevExpectedId) -and -not $idHitsOther)
-            if ((-not $fpHitsOther) -and (-not $idHitsOther) -and (-not $idMismatchPrev) -and ($fpMatchesPrev -or $idMatchesPrev)) {
-                $prevTmp = $prevVault + '.tmp-' + $RunId
-                [System.IO.File]::Copy($RollbackFile, $prevTmp, $true)
-                try {
-                    [System.IO.File]::Replace($prevTmp, $prevVault, [System.Management.Automation.Language.NullString]::Value, $true)
-                } catch {
-                    try { Remove-Item -LiteralPath $prevTmp -Force -ErrorAction SilentlyContinue } catch {}
-                    throw
-                }
-                $PrevRefreshedId = $PrevActiveId
-                $PrevRefreshedFp = [string]$liveMeta.fingerprint
-                Write-SwitchLog "Refreshed previous active slot from verified rollback snapshot."
+            if ((-not $fpHitsOther) -and (-not $idHitsOther) -and (-not $idMismatchPrev) -and ($fpMatchesPrev -or $fpMatchesPreShutdown)) {
+                $ShouldRefreshPrevVault = $true
+                $PrevVaultToRefresh = $prevVault
             } else {
                 Write-SwitchLog "Skipped refreshing previous slot due to identity/fingerprint guard."
             }
@@ -1474,8 +1566,29 @@ try {
 
     # 3. 写入目标身份并回读校验（进入写入临界区）
     $HasModifiedLive = $true
-    Apply-VerifiedObjToLive $targetObj
+    $null = Apply-VerifiedObjToLive $targetObj
     Write-SwitchLog "Applied and verified target credentials."
+
+    # 3.5 目标切换完全成功后，再将本轮已核验的回滚快照原子同步到旧槽位（避免 Step 3 失败导致磁盘保险库与 index.json 指纹失步）
+    $PrevRefreshedId = ''
+    $PrevRefreshedFp = ''
+    if ($ShouldRefreshPrevVault -and $PrevVaultToRefresh -and (Test-Path -LiteralPath $RollbackFile -PathType Leaf)) {
+        try {
+            $prevTmp = $PrevVaultToRefresh + '.tmp-' + $RunId
+            [System.IO.File]::Copy($RollbackFile, $prevTmp, $true)
+            try {
+                [System.IO.File]::Replace($prevTmp, $PrevVaultToRefresh, [System.Management.Automation.Language.NullString]::Value, $true)
+            } catch {
+                try { Remove-Item -LiteralPath $prevTmp -Force -ErrorAction SilentlyContinue } catch {}
+                throw
+            }
+            $PrevRefreshedId = $PrevActiveId
+            $PrevRefreshedFp = [string]$liveMeta.fingerprint
+            Write-SwitchLog "Refreshed previous active slot from verified rollback snapshot."
+        } catch {
+            Write-SwitchLog "WARN: Failed to refresh previous slot after switch: $($_.Exception.GetType().Name)"
+        }
+    }
 
     # 4. 仅写极简无 BOM active-state.json，由主进程 Node.js 统一合并到 index.json（含旧槽位续期指纹同步）
     $nowIso = (Get-Date).ToUniversalTime().ToString('o')
@@ -1495,11 +1608,16 @@ try {
     Write-SwitchLog "ERROR during switch: $($_.Exception.GetType().Name)"
     if ($HasModifiedLive -and $HasBackedUpThisRun -and (Test-Path -LiteralPath $RollbackFile -PathType Leaf)) {
         try {
-            # 回滚允许恢复合法的 0 凭据未登录状态（AllowEmpty = $true，P0-05）
+            # 回滚允许恢复合法的 0 凭据未登录状态（AllowEmpty = $true，P0-05），且启用 -IsRollback 确保辅助文件锁不阻断系统凭据恢复
             $rbObj = Load-AndVerifyVault $RollbackFile $true
-            Apply-VerifiedObjToLive $rbObj
-            Write-SwitchLog "Rolled back cleanly from current run backup."
-            [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已从本轮加密备份自动恢复原账号状态。", $Utf8NoBom)
+            $rbWarnings = @(Apply-VerifiedObjToLive $rbObj -IsRollback)
+            if ($rbWarnings.Count -gt 0) {
+                Write-SwitchLog "Rolled back credentials cleanly with auxiliary file warning(s)."
+                [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已恢复原账号登录凭据，但部分辅助状态文件被占用未能同步（详见 last-switch.log）。", $Utf8NoBom)
+            } else {
+                Write-SwitchLog "Rolled back cleanly from current run backup."
+                [System.IO.File]::WriteAllText($ErrFile, "冷切换未完成，已从本轮加密备份自动恢复原账号状态。", $Utf8NoBom)
+            }
         } catch {
             Write-SwitchLog "CRITICAL: Rollback failed: $($_.Exception.GetType().Name)"
             [System.IO.File]::WriteAllText($ErrFile, "冷切换失败且自动回滚异常，请保留 accounts 目录下的 _rollback-$RunId.dpapi 文件并检查登录状态。", $Utf8NoBom)
@@ -1515,7 +1633,7 @@ try {
 `;
 }
 
-async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, originalHome }) {
+async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, originalHome, liveEmail = '' }) {
   if (coldSwitchInProgress) {
     throw new Error('已有账号切换任务正在执行，请勿重复点击。');
   }
@@ -1547,6 +1665,20 @@ async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, o
       .filter((a) => a.id !== (idx.activeId || '') && a.identityHash)
       .map((a) => a.identityHash);
 
+    // 仅当实时 language_server 已确认在线邮箱归属 prevAcc 时，在关机前采集当前实时凭据指纹作为 OAuth 自动续期回写凭证
+    let preShutdownVerifiedFingerprint = '';
+    if (prevAcc && prevAcc.id !== targetId && liveEmail && prevAcc.identityHash) {
+      const liveIdHash = hashIdentity(liveEmail);
+      if (liveIdHash && liveIdHash === prevAcc.identityHash && !otherIdentityHashes.includes(liveIdHash)) {
+        try {
+          const liveProbe = await probeCurrentCredentialFingerprint();
+          if (liveProbe && liveProbe.ok && liveProbe.fingerprint && !otherFingerprints.includes(liveProbe.fingerprint)) {
+            preShutdownVerifiedFingerprint = liveProbe.fingerprint;
+          }
+        } catch {}
+      }
+    }
+
     const scriptContent = buildColdSwitchScript({
       dataDir,
       copyDir,
@@ -1555,6 +1687,7 @@ async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, o
       prevActiveId: idx.activeId || '',
       prevExpectedFingerprint: prevAcc && prevAcc.fingerprint ? prevAcc.fingerprint : '',
       prevExpectedIdentityHash: prevAcc && prevAcc.identityHash ? prevAcc.identityHash : '',
+      preShutdownVerifiedFingerprint,
       otherFingerprints,
       otherIdentityHashes,
       readyFile,

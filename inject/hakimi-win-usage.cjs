@@ -53,7 +53,7 @@ const FAILURE_RULES = [
     code: 'region_or_eligibility',
     label: '地区或账号资格受限',
     hint: '请检查代理节点（建议使用日/美/新/台节点并关闭自动切换）及账号补丁状态',
-    pattern: /location is not supported|ineligible|region not supported|checkFreeTierEligibility|PERMISSION_DENIED.*region/i,
+    pattern: /location is not supported|ineligible|region not supported|checkFreeTierEligibility|PERMISSION_DENIED.{0,80}region/i,
   },
   {
     code: 'network_or_proxy',
@@ -65,7 +65,7 @@ const FAILURE_RULES = [
     code: 'auth_expired',
     label: '身份认证已过期',
     hint: '请重新登录 Google 账号或通过多账号切换刷新登录态',
-    pattern: /UNAUTHENTICATED|invalid_grant|token expired|status[=:\s]+401\b|auth.*failed|unauthorized/i,
+    pattern: /UNAUTHENTICATED|invalid_grant|token expired|status[=:\s]+401\b|auth.{0,40}failed|unauthorized/i,
   },
   {
     code: 'quota_or_rate_limit',
@@ -77,7 +77,7 @@ const FAILURE_RULES = [
     code: 'context_overflow',
     label: '上下文长度超限',
     hint: '当前会话上下文已接近上限，建议点击胶囊上的「压缩」执行 /compact',
-    pattern: /context[\s_-]?length|too many tokens|token limit|prompt is too long|max.*tokens.*exceeded|INVALID_ARGUMENT.*token/i,
+    pattern: /context[\s_-]?length|too many tokens|token limit|prompt is too long|max.{0,40}tokens.{0,40}exceeded|INVALID_ARGUMENT.{0,80}token/i,
   },
   {
     code: 'server_overloaded',
@@ -148,8 +148,10 @@ function redactLogSnippet(raw) {
     .slice(0, 180);
 }
 
+const MAX_CLASSIFY_MESSAGE_CHARS = 4096;
+
 function classifyFailureMessage(rawText) {
-  const text = String(rawText || '').trim();
+  const text = String(rawText || '').trim().slice(0, MAX_CLASSIFY_MESSAGE_CHARS);
   if (!text) return null;
   for (const rule of FAILURE_RULES) {
     if (rule.pattern.test(text)) {
