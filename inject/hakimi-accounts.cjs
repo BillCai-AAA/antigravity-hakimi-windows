@@ -448,12 +448,63 @@ public static class HakimiWinVault {
         }
     }
 
+    public static string ComputeEmailHash(string rawEmail) {
+        string norm = (rawEmail ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(norm)) return "";
+        using (var sha = SHA256.Create()) {
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes("hakimi-id-v1:" + norm));
+            var hex = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) hex.Append(hash[i].ToString("x2"));
+            return hex.ToString();
+        }
+    }
+
     public static bool IsOnboardingKey(string key) {
         if (string.IsNullOrEmpty(key)) return false;
         string low = key.ToLowerInvariant();
         return low.StartsWith("agy.onboarding.") ||
                low == "lastloginusername" ||
                low == "lastloginisgcptos";
+    }
+
+    public static bool IsOnboardingIdentityKey(string key) {
+        if (string.IsNullOrEmpty(key)) return false;
+        string low = key.ToLowerInvariant();
+        return low == "agy.onboarding.lastloginusername" ||
+               low == "agy.onboarding.lastloginemail" ||
+               low == "lastloginusername";
+    }
+
+    public static string SanitizeOnboardingJson(string onboardingJson, string verifiedEmail, bool stripIdentity) {
+        var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+        ser.MaxJsonLength = 32 * 1024 * 1024;
+        var cur = ser.Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(onboardingJson) ? "{}" : onboardingJson);
+        if (cur == null) cur = new Dictionary<string, object>();
+        string trimmedEmail = (verifiedEmail ?? "").Trim();
+        if (stripIdentity || !string.IsNullOrEmpty(trimmedEmail)) {
+            var idKeys = new List<string>();
+            foreach (var kv in cur) {
+                if (IsOnboardingIdentityKey(kv.Key)) idKeys.Add(kv.Key);
+            }
+            foreach (var k in idKeys) cur.Remove(k);
+            if (!stripIdentity && !string.IsNullOrEmpty(trimmedEmail)) {
+                cur["agy.onboarding.lastLoginEmail"] = trimmedEmail;
+            }
+        }
+        return ser.Serialize(cur);
+    }
+
+    public static void RewriteVaultOnboardingIdentity(string vaultPath, string verifiedEmail, bool stripIdentity) {
+        string plain = ReadDecryptedUtf8(vaultPath);
+        var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+        ser.MaxJsonLength = 32 * 1024 * 1024;
+        var root = ser.Deserialize<Dictionary<string, object>>(plain);
+        if (root == null) throw new Exception("加密保险库解析结果为空");
+        string prevOnboarding = root.ContainsKey("onboardingJson") && root["onboardingJson"] != null
+            ? root["onboardingJson"].ToString()
+            : "{}";
+        root["onboardingJson"] = SanitizeOnboardingJson(prevOnboarding, verifiedEmail, stripIdentity);
+        WriteEncryptedUtf8Atomic(vaultPath, ser.Serialize(root));
     }
 
     public static string ExtractOnboardingJson(string appStoragePath) {
@@ -593,7 +644,14 @@ Write-Output (([ordered]@{ ok = $true; credentialCount = $creds.Count; fingerpri
 /**
  * 异步采集当前凭据与极小身份状态，用 DPAPI 加密写入指定目标文件（仅在通过有效性检查时写入）。
  */
-async function captureVaultEncrypted({ dataDir, vaultFilePath, targetFilters = TARGET_FILTERS, requireCredentials = true }) {
+async function captureVaultEncrypted({
+  dataDir,
+  vaultFilePath,
+  targetFilters = TARGET_FILTERS,
+  requireCredentials = true,
+  verifiedEmail = '',
+  staleOwnerFingerprint = '',
+}) {
   const lsDir = getLsDataDir(dataDir);
   const profileDir = getProfileDir(dataDir);
   const filtersPs = targetFilters.map(psSingleQuote).join(', ');
@@ -614,6 +672,8 @@ $ProfileDir = ${psSingleQuote(profileDir)}
 $VaultFile = ${psSingleQuote(vaultFilePath)}
 $MaxBytes = ${MAX_SMALL_FILE_BYTES}
 $RequireCreds = $${requireCredentials ? 'true' : 'false'}
+$VerifiedEmail = ${psSingleQuote(String(verifiedEmail || '').trim())}
+$StaleOwnerFp = ${psSingleQuote(String(staleOwnerFingerprint || '').trim())}
 
 $creds = [HakimiWinVault]::ExportByFilters($Filters)
 $fp = if ($creds.Count -gt 0) { [HakimiWinVault]::ComputeFingerprint($creds) } else { '' }
@@ -673,7 +733,17 @@ if (-not $fp -and $smallFiles.Count -gt 0) {
     }
 }
 
-$onboardingJson = [HakimiWinVault]::ExtractOnboardingJson((Join-Path $ProfileDir 'app_storage.json'))
+$appStoragePath = Join-Path $ProfileDir 'app_storage.json'
+$onboardingJson = [HakimiWinVault]::ExtractOnboardingJson($appStoragePath)
+$profileIdHash = [HakimiWinVault]::ComputeIdentityHash($appStoragePath)
+if ($VerifiedEmail) {
+    $verifiedIdHash = [HakimiWinVault]::ComputeEmailHash($VerifiedEmail)
+    if ($verifiedIdHash -and $profileIdHash -ne $verifiedIdHash) {
+        $onboardingJson = [HakimiWinVault]::SanitizeOnboardingJson($onboardingJson, $VerifiedEmail, $false)
+    }
+} elseif ($StaleOwnerFp -and $fp -and $fp -ne $StaleOwnerFp) {
+    $onboardingJson = [HakimiWinVault]::SanitizeOnboardingJson($onboardingJson, '', $true)
+}
 
 $payload = [ordered]@{
     schemaVersion = 2
@@ -858,12 +928,21 @@ async function saveCurrentAccount(
     let backupOld = '';
     let replacedVault = false;
 
+    const verifiedLiveEmail = identityVerifiedLive ? String(email || '').trim() : '';
+    const preProfileHash = hashIdentity(readCurrentIdentityFromProfile(dataDir));
+    const preStaleOwner =
+      !isOverwrite && !verifiedLiveEmail && preProfileHash
+        ? preIdx.accounts.find((a) => a.identityHash && a.identityHash === preProfileHash && a.fingerprint)
+        : null;
+
     try {
       const meta = await captureVaultEncrypted({
         dataDir,
         vaultFilePath: stagingPath,
         targetFilters,
         requireCredentials,
+        verifiedEmail: verifiedLiveEmail,
+        staleOwnerFingerprint: preStaleOwner ? preStaleOwner.fingerprint : '',
       });
 
       if (!meta || !meta.ok) {
@@ -1112,15 +1191,16 @@ async function syncActiveAccountStatus(dataDir, { targetFilters = TARGET_FILTERS
       const live = await probeCurrentCredentialFingerprint(targetFilters);
       const liveVerifiedIdHash = hashIdentity(liveEmail);
       const profileIdHash = hashIdentity(readCurrentIdentityFromProfile(dataDir));
-      const effectiveIdHash = liveVerifiedIdHash || profileIdHash;
       const loggedOut = live.ok && live.credentialCount === 0;
+      const fpMatchesActive = Boolean(activeAcc.fingerprint && live.fingerprint && live.fingerprint === activeAcc.fingerprint);
       const fpChanged = Boolean(activeAcc.fingerprint && live.fingerprint && live.fingerprint !== activeAcc.fingerprint);
-      const identityChanged = Boolean(
-        (effectiveIdHash && activeAcc.identityHash && effectiveIdHash !== activeAcc.identityHash) ||
-        (liveVerifiedIdHash && profileIdHash && liveVerifiedIdHash !== profileIdHash)
-      );
       const switchedToOtherFp = Boolean(
         live.fingerprint && idx.accounts.some((a) => a.id !== activeAcc.id && a.fingerprint === live.fingerprint)
+      );
+      // 优先以实时 language_server 在线邮箱为准；仅当无在线邮箱且当前槽位缺少凭据指纹匹配时，才回退参考可能滞后的隔离 app_storage.json
+      const effectiveIdHash = liveVerifiedIdHash || (!fpMatchesActive ? profileIdHash : '');
+      const identityChanged = Boolean(
+        effectiveIdHash && activeAcc.identityHash && effectiveIdHash !== activeAcc.identityHash
       );
       const switchedToOtherId = Boolean(
         effectiveIdHash && idx.accounts.some((a) => a.id !== activeAcc.id && a.identityHash === effectiveIdHash)
@@ -1203,6 +1283,7 @@ function buildColdSwitchScript({
   prevExpectedFingerprint = '',
   prevExpectedIdentityHash = '',
   preShutdownVerifiedFingerprint = '',
+  preShutdownVerifiedEmail = '',
   otherFingerprints = [],
   otherIdentityHashes = [],
   readyFile = '',
@@ -1243,6 +1324,7 @@ $PrevActiveId    = ${psSingleQuote(prevActiveId)}
 $PrevExpectedFp  = ${psSingleQuote(prevExpectedFingerprint)}
 $PrevExpectedId  = ${psSingleQuote(prevExpectedIdentityHash)}
 $PreShutdownVerifiedFp = ${psSingleQuote(preShutdownVerifiedFingerprint)}
+$PreShutdownVerifiedEmail = ${psSingleQuote(preShutdownVerifiedEmail)}
 $OtherFps        = [string[]]@(${otherFpsPs})
 $OtherIds        = [string[]]@(${otherIdsPs})
 $RunId           = ${psSingleQuote(effRunId)}
@@ -1344,7 +1426,17 @@ function Capture-LiveToVault([string]$VaultPath) {
         }
     }
 
-    $onboardingJson = [HakimiWinVault]::ExtractOnboardingJson((Join-Path $ProfileDir 'app_storage.json'))
+    $appStoragePath = Join-Path $ProfileDir 'app_storage.json'
+$onboardingJson = [HakimiWinVault]::ExtractOnboardingJson($appStoragePath)
+$profileIdHash = [HakimiWinVault]::ComputeIdentityHash($appStoragePath)
+if ($VerifiedEmail) {
+    $verifiedIdHash = [HakimiWinVault]::ComputeEmailHash($VerifiedEmail)
+    if ($verifiedIdHash -and $profileIdHash -ne $verifiedIdHash) {
+        $onboardingJson = [HakimiWinVault]::SanitizeOnboardingJson($onboardingJson, $VerifiedEmail, $false)
+    }
+} elseif ($StaleOwnerFp -and $fp -and $fp -ne $StaleOwnerFp) {
+    $onboardingJson = [HakimiWinVault]::SanitizeOnboardingJson($onboardingJson, '', $true)
+}
     $payload = [ordered]@{ schemaVersion = 2; createdAt = (Get-Date).ToUniversalTime().ToString('o'); credentials = $credDtos; smallFiles = $smallFiles; onboardingJson = $onboardingJson }
     [HakimiWinVault]::WriteEncryptedUtf8Atomic($VaultPath, ($payload | ConvertTo-Json -Depth 6 -Compress))
     return [ordered]@{ credentialCount = $credDtos.Count; fileCount = $smallFiles.Count; fingerprint = $fp }
@@ -1546,16 +1638,22 @@ try {
     $HasBackedUpThisRun = $true
     $ShouldRefreshPrevVault = $false
     $PrevVaultToRefresh = ''
+    $liveProfileIdHash = ''
     if ($PrevActiveId -and ($PrevActiveId -ne $TargetId) -and ($PrevExpectedFp -or $PreShutdownVerifiedFp) -and $liveMeta.credentialCount -gt 0) {
         $prevVault = Join-Path (Join-Path $AccountsDir $PrevActiveId) 'vault.dpapi'
         if (Test-Path -LiteralPath $prevVault -PathType Leaf) {
-            $liveIdHash = [HakimiWinVault]::ComputeIdentityHash((Join-Path $ProfileDir 'app_storage.json'))
+            $liveProfileIdHash = [HakimiWinVault]::ComputeIdentityHash((Join-Path $ProfileDir 'app_storage.json'))
             $fpMatchesPrev = ($PrevExpectedFp -and $liveMeta.fingerprint -eq $PrevExpectedFp)
             $fpMatchesPreShutdown = ($PreShutdownVerifiedFp -and $liveMeta.fingerprint -eq $PreShutdownVerifiedFp)
             $fpHitsOther = ($liveMeta.fingerprint -and ($OtherFps -contains $liveMeta.fingerprint))
-            $idHitsOther = ($liveIdHash -and ($OtherIds -contains $liveIdHash))
-            $idMismatchPrev = ($PrevExpectedId -and $liveIdHash -and ($liveIdHash -ne $PrevExpectedId))
-            if ((-not $fpHitsOther) -and (-not $idHitsOther) -and (-not $idMismatchPrev) -and ($fpMatchesPrev -or $fpMatchesPreShutdown)) {
+            $idGuardOk = if ($fpMatchesPreShutdown) {
+                $true
+            } else {
+                $idHitsOther = ($liveProfileIdHash -and ($OtherIds -contains $liveProfileIdHash))
+                $idMismatchPrev = ($PrevExpectedId -and $liveProfileIdHash -and ($liveProfileIdHash -ne $PrevExpectedId))
+                ((-not $idHitsOther) -and (-not $idMismatchPrev))
+            }
+            if ((-not $fpHitsOther) -and $idGuardOk -and ($fpMatchesPrev -or $fpMatchesPreShutdown)) {
                 $ShouldRefreshPrevVault = $true
                 $PrevVaultToRefresh = $prevVault
             } else {
@@ -1577,6 +1675,9 @@ try {
             $prevTmp = $PrevVaultToRefresh + '.tmp-' + $RunId
             [System.IO.File]::Copy($RollbackFile, $prevTmp, $true)
             try {
+                if ($PreShutdownVerifiedEmail -and $PrevExpectedId -and ($liveProfileIdHash -ne $PrevExpectedId)) {
+                    [HakimiWinVault]::RewriteVaultOnboardingIdentity($prevTmp, $PreShutdownVerifiedEmail, $false)
+                }
                 [System.IO.File]::Replace($prevTmp, $PrevVaultToRefresh, [System.Management.Automation.Language.NullString]::Value, $true)
             } catch {
                 try { Remove-Item -LiteralPath $prevTmp -Force -ErrorAction SilentlyContinue } catch {}
@@ -1667,13 +1768,16 @@ async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, o
 
     // 仅当实时 language_server 已确认在线邮箱归属 prevAcc 时，在关机前采集当前实时凭据指纹作为 OAuth 自动续期回写凭证
     let preShutdownVerifiedFingerprint = '';
-    if (prevAcc && prevAcc.id !== targetId && liveEmail && prevAcc.identityHash) {
-      const liveIdHash = hashIdentity(liveEmail);
+    let preShutdownVerifiedEmail = '';
+    const trimmedLiveEmail = String(liveEmail || '').trim();
+    if (prevAcc && prevAcc.id !== targetId && trimmedLiveEmail && prevAcc.identityHash) {
+      const liveIdHash = hashIdentity(trimmedLiveEmail);
       if (liveIdHash && liveIdHash === prevAcc.identityHash && !otherIdentityHashes.includes(liveIdHash)) {
         try {
           const liveProbe = await probeCurrentCredentialFingerprint();
           if (liveProbe && liveProbe.ok && liveProbe.fingerprint && !otherFingerprints.includes(liveProbe.fingerprint)) {
             preShutdownVerifiedFingerprint = liveProbe.fingerprint;
+            preShutdownVerifiedEmail = trimmedLiveEmail;
           }
         } catch {}
       }
@@ -1688,6 +1792,7 @@ async function spawnColdSwitch({ dataDir, copyDir, officialDir = '', targetId, o
       prevExpectedFingerprint: prevAcc && prevAcc.fingerprint ? prevAcc.fingerprint : '',
       prevExpectedIdentityHash: prevAcc && prevAcc.identityHash ? prevAcc.identityHash : '',
       preShutdownVerifiedFingerprint,
+      preShutdownVerifiedEmail,
       otherFingerprints,
       otherIdentityHashes,
       readyFile,

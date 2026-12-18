@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { readUsage, readLiveSession } = require('./hakimi-win-usage.cjs');
-const { callLocalLsRpc, fetchQuotaSnapshot } = require('./hakimi-quota.cjs');
+const { callLocalLsRpc, normalizeQuotaPayload, fetchQuotaSnapshot } = require('./hakimi-quota.cjs');
 const { readAppVersionFromAsar } = require('./hakimi-asar-reader.cjs');
 const {
   listAccounts,
@@ -1242,16 +1242,21 @@ async function probeLiveAccountInfo(timeoutMs = 1000) {
   const baseUrl = lsMod?.getLsBaseUrl?.() || '';
   if (!baseUrl) return { email: '', planName: '' };
   try {
-    const snap = await Promise.race([
-      fetchQuotaSnapshot({
-        getLsBaseUrl: () => lsMod?.getLsBaseUrl?.() || '',
-        getLsCsrfToken: () => lsMod?.getLsCsrfToken?.() || '',
-      }),
-      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
-    ]);
+    const csrfToken = lsMod?.getLsCsrfToken?.() || '';
+    const userRes = await callLocalLsRpc(
+      baseUrl,
+      csrfToken,
+      '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+      { metadata: { ideName: 'antigravity' } },
+      timeoutMs
+    );
+    if (!userRes || !userRes.ok || !userRes.data) {
+      return { email: '', planName: '' };
+    }
+    const normalized = normalizeQuotaPayload(userRes.data, null);
     return {
-      email: String((snap && snap.email) || '').trim(),
-      planName: String((snap && snap.planName) || '').trim(),
+      email: String((normalized && normalized.email) || '').trim(),
+      planName: String((normalized && normalized.planName) || '').trim(),
     };
   } catch {
     return { email: '', planName: '' };
