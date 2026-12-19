@@ -1033,7 +1033,54 @@ function applyConfiguredIcon(targetWin) {
   } catch {}
 }
 
+let officialI18nRedirectInstalled = false;
+function setupOfficialI18nRedirect() {
+  if (officialI18nRedirectInstalled) return;
+  try {
+    const defaultSes = session && session.defaultSession;
+    if (!defaultSes || !defaultSes.webRequest || typeof defaultSes.webRequest.onBeforeRequest !== 'function') {
+      return;
+    }
+    officialI18nRedirectInstalled = true;
+    defaultSes.webRequest.onBeforeRequest(
+      {
+        urls: [
+          'http://127.0.0.1:*/i18n/en.json*',
+          'http://localhost:*/i18n/en.json*',
+          'http://127.0.0.1:*/*/i18n/en.json*',
+          'http://localhost:*/*/i18n/en.json*',
+        ],
+      },
+      (details, callback) => {
+        try {
+          const i18nEnabled = !(currentConfig && currentConfig.i18n && currentConfig.i18n.enabled === false);
+          if (i18nEnabled && details && typeof details.url === 'string') {
+            const parsed = new URL(details.url);
+            if (
+              parsed.protocol === 'http:' &&
+              (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+              parsed.pathname.endsWith('/i18n/en.json')
+            ) {
+              parsed.pathname = parsed.pathname.replace(/\/i18n\/en\.json$/, '/i18n/zh-CN.json');
+              callback({ redirectURL: parsed.toString() });
+              return;
+            }
+          }
+        } catch {}
+        callback({});
+      }
+    );
+  } catch {}
+}
+
+if (typeof app.whenReady === 'function') {
+  void app.whenReady().then(() => {
+    setupOfficialI18nRedirect();
+  }).catch(() => {});
+}
+
 app.on('browser-window-created', (_event, win) => {
+  setupOfficialI18nRedirect();
   applyConfiguredIcon(win);
   win.once('ready-to-show', () => applyConfiguredIcon(win));
 });
@@ -1089,8 +1136,15 @@ ipcMain.handle('hakimi:save-config', (event, nextConfig) => {
   }
   const prevProxyKey = JSON.stringify(currentConfig.proxy);
   const prevUpdaterEnabled = currentConfig.updater.enabled;
+  const prevI18nEnabled = currentConfig.i18n.enabled !== false;
   currentConfig = saveConfig(nextConfig, dataDir);
   const nextProxyKey = JSON.stringify(currentConfig.proxy);
+  const nextI18nEnabled = currentConfig.i18n.enabled !== false;
+  if (prevI18nEnabled !== nextI18nEnabled) {
+    try {
+      void session?.defaultSession?.clearCache?.().catch(() => {});
+    } catch {}
+  }
   const requiresRestart =
     prevProxyKey !== nextProxyKey || prevUpdaterEnabled !== currentConfig.updater.enabled;
   const state = buildStatePayload(event.sender);

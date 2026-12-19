@@ -15,25 +15,28 @@
 
   const SETTINGS_NAV_KEYWORDS = new Set([
     'general', '通用', '常规',
+    'preferences', '偏好设置',
+    'permissions', '权限',
     'agent', '智能体',
     'browser', '浏览器',
-    'customizations', 'customization', '自定义扩展', '自定义',
-    'account', '账户', '账号', 'auth and billing', '身份验证与计费',
+    'customizations', 'customization', '自定义扩展', '自定义项', '自定义',
+    'account', '账户', '账号', 'auth and billing', '身份验证与计费', '身份验证和结算',
     'appearance', '外观', 'theme', '主题',
     'notifications', '通知',
     'terminal', '终端',
-    'shortcuts', 'keybindings', '快捷键',
+    'shortcuts', 'keyboard shortcuts', 'keybindings', '快捷键', '键盘快捷键',
     'privacy', '隐私',
     'advanced', '高级', '高级设置',
     'about', '关于',
-    'app', 'application', '应用设置',
+    'app', 'application', '应用', '应用设置',
     'plugins', '插件', 'extensions', '扩展插件',
-    'automations', '自动化',
-    'models', '模型', 'editor', '编辑器',
+    'automations', '自动化', '自动化操作',
+    'models', 'models & usage', '模型', '模型与用量', 'editor', '编辑器',
+    'environments', '运行环境', 'voice', '语音', 'import', '导入', 'system', '系统',
   ]);
 
   const EXCLUDED_SIDEBAR_KEYWORDS = [
-    'new chat', 'new conversation', '新建会话', '新建对话',
+    'new chat', 'new conversation', '新建会话', '新建对话', '发起新对话', '新对话',
   ];
 
   const MODULE_META = [
@@ -2031,7 +2034,7 @@
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('界面中文', 'Chinese UI')}</div>
-              <div class="row-desc">${t('自动翻译界面文案，关闭后恢复官方英文。', 'Translate interface text into Chinese. Disable to use official English.')}</div>
+              <div class="row-desc">${t('优先加载官方内置中文语言包并补译缺口文案，关闭后恢复官方英文。', 'Load the built-in official Chinese language pack with gap fallbacks. Disable to use official English.')}</div>
             </div>
             ${renderSwitch('i18n-enabled', Boolean(cfg.i18n.enabled))}
           </div>
@@ -2559,7 +2562,7 @@
   function isAccountNavSelected(layout) {
     if (!layout || !Array.isArray(layout.items)) return false;
     const accItems = layout.items.filter((el) =>
-      /^(?:account|账户|账号|auth\s+and\s+billing|身份验证与计费)$/i.test(normalizeLabel(el.textContent))
+      /^(?:account|账户|账号|auth\s+and\s+billing|身份验证与计费|身份验证和结算)$/i.test(normalizeLabel(el.textContent))
     );
     if (!accItems.length) return false;
     const accBtn = accItems[0];
@@ -2607,7 +2610,7 @@
       (b) => isVisible(b) && !b.closest(`#${HOST_ID}, #${ACC_QUICK_HOST_ID}`)
     );
     const signOutBtn = buttons.find((b) =>
-      /\b(?:sign\s*out|log\s*out)\b|退出登录|登出|退出账号/i.test(normalizeLabel(b.textContent))
+      /\b(?:sign\s*out|log\s*out)\b|退出登录|登出|退出账号|^退出$/i.test(normalizeLabel(b.textContent))
     );
 
     // 2) 查找顶部 Account 标题（兼容 h1/h2/h3 与 div/span 标题）
@@ -2620,7 +2623,7 @@
       const r = el.getBoundingClientRect();
       if (r.top - paneRect.top > 140 || r.height > 48) continue;
       const t = normalizeLabel(el.textContent);
-      if (/^(?:account|账户|账号|auth\s+and\s+billing|身份验证与计费)$/i.test(t)) {
+      if (/^(?:account|账户|账号|auth\s+and\s+billing|身份验证与计费|身份验证和结算)$/i.test(t)) {
         const fs = parseFloat(window.getComputedStyle(el).fontSize) || 13;
         if (fs >= 14 || /^H[1-3]$/.test(el.tagName)) {
           accountHeading = el;

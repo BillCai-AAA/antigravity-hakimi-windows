@@ -103,7 +103,7 @@
         el.parentElement?.textContent?.slice(0, 80) || '',
       ].join(' ');
       let score = 0;
-      if (/ask anything|@ to mention|\/ for|随便问|输入消息|prosemirror|tiptap/i.test(meta)) score += 100;
+      if (/ask anything|@ to mention|\/ for|随便问|随时提问|随意提问|输入消息|prosemirror|tiptap/i.test(meta)) score += 100;
       if (el.getAttribute('role') === 'textbox') score += 30;
       if (r.top >= window.innerHeight * 0.4) score += 40;
       if (r.width >= 300) score += 20;
@@ -202,8 +202,8 @@
         if (r.width < 200 || r.width > 560 || r.height < 90 || r.height > 760) continue;
         const fullText = card.textContent || '';
         const hasContextStats =
-          (/(?:used|已用|已使用)/i.test(fullText) && /(?:tokens|token|of\s+\d|上下文|对话|指令|空闲)/i.test(fullText)) ||
-          (/Instructions and tools|Conversation|Free|Usage|指令与工具|使用情况|剩余额度/i.test(fullText));
+          (/(?:used|已用|已使用|已占用)/i.test(fullText) && /(?:tokens|token|of\s+\d|上下文|对话|指令|空闲|可用)/i.test(fullText)) ||
+          (/Instructions and tools|Conversation|Free|Usage|指令与工具|指令和工具|使用情况|用量|可用|剩余额度/i.test(fullText));
         if (hasContextStats) {
           // 标题所在行容器：若 el 的父元素横向占满卡片宽的大半且高度紧凑，就是标题行；否则用 el 自身包一层
           const headerRow =
