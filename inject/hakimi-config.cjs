@@ -7,6 +7,8 @@ const path = require('node:path');
 const APP_DATA_FOLDER_NAME = 'Antigravity Hakimi';
 const DEFAULT_REPO_NAME = 'antigravity-hakimi-windows';
 const DEFAULT_NO_PROXY = 'localhost,127.0.0.1,::1';
+const HAKIMI_APP_USER_MODEL_ID = 'com.antigravity.hakimi';
+const HAKIMI_SHORTCUT_NAME = 'Antigravity 哈基米.lnk';
 
 const DEFAULT_CONFIG = Object.freeze({
   schemaVersion: 1,
@@ -107,15 +109,61 @@ function normalizeProxyUrl(raw) {
   }
 }
 
+const GITHUB_SUBPAGE_HEADS = new Set([
+  'releases',
+  'tree',
+  'commits',
+  'commit',
+  'blob',
+  'tags',
+  'issues',
+  'pulls',
+  'actions',
+  'wiki',
+]);
+
 function normalizeGithubRepo(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
-  const cleaned = trimmed
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '');
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) {
-    return cleaned;
+  let pathPart = '';
+  let fromGithubUrl = false;
+
+  const sshMatch = trimmed.match(/^(?:ssh:\/\/)?git@github\.com[:/](.+)$/i);
+  if (sshMatch) {
+    pathPart = sshMatch[1].split(/[?#]/)[0];
+    fromGithubUrl = true;
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.hostname.toLowerCase() !== 'github.com') {
+        return '';
+      }
+      pathPart = u.pathname;
+      fromGithubUrl = true;
+    } catch {
+      return '';
+    }
+  } else if (/^github\.com\//i.test(trimmed)) {
+    pathPart = trimmed.replace(/^github\.com\//i, '').split(/[?#]/)[0];
+    fromGithubUrl = true;
+  } else {
+    pathPart = trimmed;
+  }
+
+  const segs = pathPart.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (segs.length < 2) return '';
+  if (segs.length > 2) {
+    if (!fromGithubUrl || !GITHUB_SUBPAGE_HEADS.has(segs[2].toLowerCase())) {
+      return '';
+    }
+  }
+  const owner = segs[0];
+  const repo = segs[1].replace(/\.git$/i, '');
+  if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    return '';
+  }
+  if (/^[A-Za-z0-9_.-]+$/.test(owner) && /^[A-Za-z0-9_.-]+$/.test(repo)) {
+    return `${owner}/${repo}`;
   }
   return '';
 }
@@ -327,6 +375,8 @@ module.exports = {
   APP_DATA_FOLDER_NAME,
   DEFAULT_REPO_NAME,
   DEFAULT_NO_PROXY,
+  HAKIMI_APP_USER_MODEL_ID,
+  HAKIMI_SHORTCUT_NAME,
   DEFAULT_CONFIG,
   resolveDataDir,
   getConfigPath,

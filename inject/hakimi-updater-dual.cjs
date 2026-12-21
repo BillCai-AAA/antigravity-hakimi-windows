@@ -131,7 +131,7 @@ function checkOfficialCompatibility({ cliDir, officialDir, currentVersion, origi
 /**
  * 严格限定 HTTPS + GitHub 白名单域名的零依赖 GET（支持无认证 HTTP 代理 CONNECT，不支持协议明确报错绝不静默直连）
  */
-function httpsGetGithubJson(rawUrl, { proxyUrl = '', timeoutMs = 12000, maxRedirects = 3 } = {}) {
+function httpsGetGithubJson(rawUrl, { proxyUrl = '', timeoutMs = 12000, maxRedirects = 3, accept = '' } = {}) {
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -148,7 +148,7 @@ function httpsGetGithubJson(rawUrl, { proxyUrl = '', timeoutMs = 12000, maxRedir
 
     const reqHeaders = {
       'User-Agent': 'Antigravity-Hakimi-Windows',
-      Accept: 'application/vnd.github+json',
+      Accept: accept || 'application/vnd.github+json',
     };
 
     const handleResponse = (res) => {
@@ -166,7 +166,7 @@ function httpsGetGithubJson(rawUrl, { proxyUrl = '', timeoutMs = 12000, maxRedir
           reject(new Error(`安全拦截：重定向目标不在 GitHub 白名单内 (${nextUrl.hostname})`));
           return;
         }
-        httpsGetGithubJson(nextUrl.toString(), { proxyUrl, timeoutMs, maxRedirects: maxRedirects - 1 })
+        httpsGetGithubJson(nextUrl.toString(), { proxyUrl, timeoutMs, maxRedirects: maxRedirects - 1, accept })
           .then(resolve, reject);
         return;
       }
@@ -271,7 +271,8 @@ function validateSafeGithubPageUrl(rawUrl, expectedRepo) {
     const p = u.pathname;
     const pLower = p.toLowerCase();
     const repoPrefix = `/${repo.toLowerCase()}`;
-    // 严格限定仅放行该仓库的 Release 网页或 Commit 网页，显式拒绝 /releases/download/ 附件与 .patch/.diff（P1-E）
+    // 严格限定仅放行该仓库主页、Release 网页或 Commit 网页，显式拒绝 /releases/download/ 附件与 .patch/.diff（P1-E）
+    const isRepoHome = pLower === repoPrefix || pLower === `${repoPrefix}/`;
     const isReleasesHome = pLower === `${repoPrefix}/releases`;
     const isReleaseTagPage =
       pLower.startsWith(`${repoPrefix}/releases/tag/`) &&
@@ -279,11 +280,177 @@ function validateSafeGithubPageUrl(rawUrl, expectedRepo) {
       !pLower.includes('/download/') &&
       !/\.(?:patch|diff)$/i.test(p);
     const isCommitPage = new RegExp(`^/${repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/commit/[0-9a-f]{7,40}$`, 'i').test(p);
-    if (isReleasesHome || isReleaseTagPage || isCommitPage) {
+    if (isRepoHome || isReleasesHome || isReleaseTagPage || isCommitPage) {
       return u.toString();
     }
   } catch {}
   return fallback;
+}
+
+function decodeXmlEntities(raw) {
+  return String(raw || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&#(\d{1,6});/g, (_m, dec) => {
+      const code = parseInt(dec, 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]{1,6});/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&amp;/g, '&');
+}
+
+function extractSimpleXmlTag(segment, tagName) {
+  const src = String(segment || '');
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let pos = 0;
+  while (pos < src.length) {
+    const start = src.indexOf(openToken, pos);
+    if (start < 0) return '';
+    const nextCh = src[start + openToken.length];
+    if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '\t' && nextCh !== '\r' && nextCh !== '\n') {
+      pos = start + openToken.length;
+      continue;
+    }
+    const gt = src.indexOf('>', start + openToken.length);
+    if (gt < 0) return '';
+    const end = src.indexOf(closeToken, gt + 1);
+    if (end < 0) return '';
+    return src.slice(gt + 1, end);
+  }
+  return '';
+}
+
+function extractFirstEntryBlock(xml) {
+  const src = String(xml || '');
+  const start = src.indexOf('<entry');
+  if (start < 0) return { feedHead: src, entry: '' };
+  const gt = src.indexOf('>', start + 6);
+  const end = gt >= 0 ? src.indexOf('</entry>', gt + 1) : -1;
+  if (gt < 0 || end < 0) return { feedHead: src.slice(0, start), entry: '' };
+  return {
+    feedHead: src.slice(0, start),
+    entry: src.slice(gt + 1, end),
+  };
+}
+
+function extractAlternateHref(segment) {
+  const src = String(segment || '');
+  let pos = 0;
+  let fallbackHref = '';
+  while (pos < src.length) {
+    const start = src.indexOf('<link', pos);
+    if (start < 0) break;
+    const gt = src.indexOf('>', start + 5);
+    if (gt < 0) break;
+    const tag = src.slice(start, gt + 1);
+    pos = gt + 1;
+    const hm = tag.match(/\bhref="([^"]+)"/i) || tag.match(/\bhref='([^']+)'/i);
+    if (!hm) continue;
+    const href = decodeXmlEntities(hm[1].trim());
+    if (/\brel=["']alternate["']/i.test(tag)) return href;
+    if (!fallbackHref) fallbackHref = href;
+  }
+  return fallbackHref;
+}
+
+/**
+ * 当 api.github.com 遭遇共享代理 IP 未认证限流（HTTP 403 / 429）时，
+ * 自动回退至 github.com 原生 Atom 订阅源（无 60 次/小时 IP 限流，严格锁定白名单域名与网页 URL 校验）。
+ */
+async function checkGithubUpdatesViaAtom(repo, { proxyUrl = '', branchHint = '', skipReleases = false } = {}) {
+  const atomAccept = 'application/atom+xml, application/xml, text/xml, */*';
+  if (!skipReleases) {
+    const relAtom = await httpsGetGithubJson(`https://github.com/${repo}/releases.atom`, {
+      proxyUrl,
+      accept: atomAccept,
+    });
+    if (relAtom.statusCode === 200) {
+      const { entry } = extractFirstEntryBlock(relAtom.body);
+      if (entry) {
+        const href = extractAlternateHref(entry);
+        const tagMatch = href.match(/\/releases\/tag\/([^/?#]+)/i);
+        const decodedTag = tagMatch ? decodeURIComponent(tagMatch[1]).trim() : '';
+        const title = decodeXmlEntities(extractSimpleXmlTag(entry, 'title')).replace(/\s+/g, ' ').trim().slice(0, 120);
+        const remoteTag = decodedTag || title;
+        if (remoteTag) {
+          const pageUrl = validateSafeGithubPageUrl(href, repo);
+          return {
+            ok: true,
+            configured: true,
+            repo,
+            kind: 'release',
+            remoteTag,
+            title: title || remoteTag,
+            notes: '',
+            publishedAt: extractSimpleXmlTag(entry, 'updated').trim(),
+            htmlUrl: pageUrl,
+            releaseUrl: pageUrl,
+          };
+        }
+      }
+    }
+  }
+
+  const commitsUrl = branchHint
+    ? `https://github.com/${repo}/commits/${encodeURIComponent(branchHint)}.atom`
+    : `https://github.com/${repo}/commits.atom`;
+  const comAtom = await httpsGetGithubJson(commitsUrl, { proxyUrl, accept: atomAccept });
+  if (comAtom.statusCode !== 200) {
+    return {
+      ok: false,
+      configured: true,
+      repo,
+      reason: `GitHub API 限流且网页订阅源返回 HTTP ${comAtom.statusCode}`,
+    };
+  }
+  const { feedHead, entry } = extractFirstEntryBlock(comAtom.body);
+  if (!entry) {
+    return { ok: false, configured: true, repo, reason: '仓库尚无公开提交记录' };
+  }
+
+  let branch = branchHint;
+  if (!branch) {
+    const feedId = decodeXmlEntities(extractSimpleXmlTag(feedHead, 'id')).trim();
+    const idBranch = feedId.match(/\/commits\/([^/?#<]+)/i);
+    if (idBranch) {
+      branch = decodeURIComponent(idBranch[1]).trim();
+    } else {
+      const feedTitle = decodeXmlEntities(extractSimpleXmlTag(feedHead, 'title')).trim();
+      const idx = feedTitle.lastIndexOf(':');
+      if (idx >= 0 && idx + 1 < feedTitle.length) {
+        branch = feedTitle.slice(idx + 1).trim();
+      }
+    }
+  }
+  if (!branch) branch = 'main';
+
+  const href = extractAlternateHref(entry);
+  const entryId = extractSimpleXmlTag(entry, 'id').trim();
+  const shaMatch = href.match(/\/commit\/([0-9a-f]{7,40})(?:$|[/?#])/i) || entryId.match(/Commit\/([0-9a-f]{7,40})/i);
+  const sha = shaMatch ? shaMatch[1].slice(0, 12) : '';
+  const title = decodeXmlEntities(extractSimpleXmlTag(entry, 'title')).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const pageUrl = validateSafeGithubPageUrl(href, repo);
+
+  return {
+    ok: true,
+    configured: true,
+    repo,
+    kind: 'commit',
+    branch,
+    sha,
+    remoteTag: sha ? `${branch}@${sha}` : branch,
+    title: title || `${branch} 最新提交`,
+    notes: '',
+    publishedAt: extractSimpleXmlTag(entry, 'updated').trim(),
+    htmlUrl: pageUrl,
+    releaseUrl: pageUrl,
+  };
 }
 
 /**
@@ -314,8 +481,14 @@ async function checkGithubUpdates({ githubRepo, proxyUrl = '' }) {
         releaseUrl: pageUrl,
       };
     }
+    if (relRes.statusCode === 403 || relRes.statusCode === 429) {
+      return await checkGithubUpdatesViaAtom(repo, { proxyUrl, skipReleases: false });
+    }
 
     const repoRes = await httpsGetGithubJson(`https://api.github.com/repos/${repo}`, { proxyUrl });
+    if (repoRes.statusCode === 403 || repoRes.statusCode === 429) {
+      return await checkGithubUpdatesViaAtom(repo, { proxyUrl, skipReleases: relRes.statusCode === 404 });
+    }
     if (repoRes.statusCode !== 200) {
       return { ok: false, configured: true, repo, reason: `GitHub API 返回 HTTP ${repoRes.statusCode}` };
     }
@@ -325,6 +498,13 @@ async function checkGithubUpdates({ githubRepo, proxyUrl = '' }) {
       `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
       { proxyUrl }
     );
+    if (commitRes.statusCode === 403 || commitRes.statusCode === 429) {
+      return await checkGithubUpdatesViaAtom(repo, {
+        proxyUrl,
+        branchHint: branch,
+        skipReleases: relRes.statusCode === 404,
+      });
+    }
     if (commitRes.statusCode !== 200) {
       return { ok: false, configured: true, repo, reason: `读取分支提交失败 (HTTP ${commitRes.statusCode})` };
     }
@@ -338,6 +518,7 @@ async function checkGithubUpdates({ githubRepo, proxyUrl = '' }) {
       repo,
       kind: 'commit',
       branch,
+      sha,
       remoteTag: `${branch}@${sha}`,
       title: title || `${branch} 最新提交`,
       notes: '',

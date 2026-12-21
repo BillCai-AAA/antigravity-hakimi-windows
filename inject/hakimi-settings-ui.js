@@ -2429,19 +2429,39 @@
 
       let ghDesc = '';
       let ghBtns = '';
-      const ghPageUrl = gh.releaseUrl || gh.htmlUrl || '';
-      const ghUpdateCmd = gh.hasGitRepo && gh.updateCommand ? String(gh.updateCommand) : '';
+      const ghRepo = String(gh.repo || '').trim();
+      const ghPageUrl = gh.releaseUrl || gh.htmlUrl || (ghRepo && !gh.invalidFormat ? `https://github.com/${ghRepo}/releases` : '');
+      const ghUpdateCmd = gh.updateCommand ? String(gh.updateCommand) : '';
+      const unsavedNote = gh.unsavedRepo
+        ? `<div class="row-desc" style="margin-top:4px;">${t('提示：当前检查的是输入框中的新仓库地址，如需长期生效请点击右下角「保存」。', 'Note: Checked using the unsaved repo input. Click Save below to persist.')}</div>`
+        : '';
+      const modeHint = gh.updateMode === 'zip'
+        ? `<div class="row-desc" style="margin-top:4px;">${t('当前工具目录未包含 .git，复制的命令将自动下载最新源码压缩包覆盖并重新装配。', 'Tool folder is not a Git clone; the copied command will fetch the latest source archive and rebuild.')}</div>`
+        : '';
+
       if (!gh.configured) {
         ghDesc = t('未配置哈基米 GitHub 仓库（仅检查官方客户端）。', 'No GitHub repository configured (checking official client only).');
+      } else if (gh.invalidFormat) {
+        ghDesc = t(`地址格式无效（${escHtml(ghRepo)}）：${escHtml(gh.reason)}`, `Invalid repo (${escHtml(ghRepo)}): ${escHtml(gh.reason)}`);
       } else if (!gh.ok) {
-        ghDesc = t(`检查失败（${escHtml(gh.repo)}）：${escHtml(gh.reason)}`, `Check failed (${escHtml(gh.repo)}): ${escHtml(gh.reason)}`);
+        const fallbackHint = ghUpdateCmd
+          ? `<div class="row-desc" style="margin-top:4px;">${t('在线查询未连通，仍可直接复制下方更新命令在终端拉取最新代码并重装。', 'Online query failed, but you can still copy the update command below to pull and rebuild in terminal.')}</div>`
+          : '';
+        ghDesc = t(`在线查询未完成（${escHtml(ghRepo)}）：${escHtml(gh.reason)}`, `Check failed (${escHtml(ghRepo)}): ${escHtml(gh.reason)}`) + fallbackHint + modeHint + unsavedNote;
       } else {
         const pubTime = gh.publishedAt ? ` · ${escHtml(String(gh.publishedAt).slice(0, 10))}` : '';
+        let syncNote = '';
+        if (gh.localSha && gh.sha) {
+          const sameSha = String(gh.localSha).toLowerCase() === String(gh.sha).toLowerCase();
+          syncNote = sameSha
+            ? t(` · 本地已是最新 (${escHtml(gh.localSha.slice(0, 7))})`, ` · Local up to date (${escHtml(gh.localSha.slice(0, 7))})`)
+            : t(` · 本地 ${escHtml(gh.localSha.slice(0, 7))} → 可更新`, ` · Local ${escHtml(gh.localSha.slice(0, 7))} → Update available`);
+        }
         const notesLine = gh.notes ? `<div class="row-desc" style="margin-top:4px;white-space:pre-line;">${escHtml(String(gh.notes).slice(0, 260))}</div>` : '';
-        const cmdHint = !ghUpdateCmd
-          ? `<div class="row-desc" style="margin-top:4px;">${t('当前工具目录不是 Git 仓库，可打开发布页下载源码覆盖后双击 update-hakimi.cmd。', 'Tool folder is not a Git clone; open the release page to download and re-run update-hakimi.cmd.')}</div>`
-          : '';
-        ghDesc = `${escHtml(gh.repo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${notesLine}${cmdHint}`;
+        ghDesc = `${escHtml(ghRepo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${syncNote}${notesLine}${modeHint}${unsavedNote}`;
+      }
+
+      if (gh.configured && !gh.invalidFormat) {
         const parts = [];
         if (ghUpdateCmd) {
           parts.push(`<button type="button" id="btn-copy-gh-cmd">${t('复制更新命令', 'Copy Update Command')}</button>`);
@@ -2478,7 +2498,7 @@
       });
       shadow.getElementById('btn-open-gh')?.addEventListener('click', async () => {
         try {
-          const r = await ipcRenderer.invoke('hakimi:open-github-release', ghPageUrl);
+          const r = await ipcRenderer.invoke('hakimi:open-github-release', { url: ghPageUrl, repo: ghRepo });
           if (!r || !r.ok) {
             showBanner(t('无法打开链接：', 'Cannot open URL: ') + ((r && (r.error || r.reason)) || t('校验未通过', 'Invalid URL')));
           }
@@ -2495,7 +2515,11 @@
       btn.disabled = true;
       btn.textContent = t('检查中…', 'Checking…');
       try {
-        dualUpdateResult = await ipcRenderer.invoke('hakimi:dual-update-check');
+        dualUpdateResult = await ipcRenderer.invoke('hakimi:dual-update-check', {
+          githubRepo: cfg.updater.githubRepo,
+          proxyEnabled: Boolean(cfg.proxy.enabled),
+          proxyUrl: cfg.proxy.url,
+        });
         renderDualUpdateBox(dualUpdateResult);
       } catch (e) {
         showBanner(t('检查更新失败：', 'Update check failed: ') + ((e && e.message) || t('未知错误', 'Unknown error')));

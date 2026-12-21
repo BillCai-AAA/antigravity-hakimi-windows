@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, Notification, session, shell } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -31,8 +31,11 @@ const {
   validateSafeGithubPageUrl,
 } = require('./hakimi-updater-dual.cjs');
 const {
+  HAKIMI_APP_USER_MODEL_ID,
   resolveDataDir,
   getConfigPath,
+  normalizeProxyUrl,
+  normalizeGithubRepo,
   readConfig,
   saveConfig,
   validateConfigBeforeSave,
@@ -57,9 +60,58 @@ fs.mkdirSync(profile, { recursive: true });
 fs.mkdirSync(home, { recursive: true });
 
 app.setName('Antigravity Hakimi');
+if (process.platform === 'win32' && typeof app.setAppUserModelId === 'function') {
+  app.setAppUserModelId(HAKIMI_APP_USER_MODEL_ID);
+}
 app.setPath('userData', profile);
 process.env.USERPROFILE = home;
 process.env.HOME = home;
+
+// Windows 系统通知保活与唤起增强：防止实例被提前垃圾回收丢失点击回调，并支持从托盘或后台可靠唤起哈基米窗口
+const activeNotifications = new Set();
+if (
+  process.platform === 'win32' &&
+  Notification &&
+  Notification.prototype &&
+  typeof Notification.prototype.show === 'function'
+) {
+  const origNotificationShow = Notification.prototype.show;
+  Notification.prototype.show = function hakimiNotificationShow(...args) {
+    activeNotifications.add(this);
+    const release = () => {
+      clearTimeout(safetyTimer);
+      activeNotifications.delete(this);
+    };
+    const safetyTimer = setTimeout(release, 15 * 60 * 1000);
+    if (typeof safetyTimer.unref === 'function') safetyTimer.unref();
+    this.once('close', release);
+    this.once('failed', release);
+    this.on('click', () => {
+      release();
+      setImmediate(() => {
+        try {
+          const utils = require('./utils');
+          const hubWins = typeof utils.getHubWindows === 'function' ? utils.getHubWindows() : [];
+          const hasVisibleWin = hubWins.some((w) => w && !w.isDestroyed() && w.isVisible() && !w.isMinimized());
+          if (!hasVisibleWin) {
+            const localWins = typeof utils.getLocalHubWindows === 'function' ? utils.getLocalHubWindows() : [];
+            if (localWins.length > 0 && localWins[0] && !localWins[0].isDestroyed()) {
+              if (localWins[0].isMinimized()) localWins[0].restore();
+              localWins[0].show();
+              localWins[0].focus();
+            } else if (typeof utils.showOrCreateWindow === 'function') {
+              const lsMod = getLanguageServerModuleSafe();
+              const port = lsMod?.getLsPort?.() || 0;
+              if (port > 0) utils.showOrCreateWindow(port);
+            }
+          }
+          app.focus({ steal: true });
+        } catch {}
+      });
+    });
+    return origNotificationShow.apply(this, args);
+  };
+}
 
 // 启动时加载用户配置并按设置注入语言服务代理环境变量（无批处理黑框）
 let currentConfig = readConfig(dataDir);
@@ -1073,9 +1125,30 @@ function setupOfficialI18nRedirect() {
   } catch {}
 }
 
+async function ensureWindowsNotificationShortcuts() {
+  if (process.platform !== 'win32') return;
+  try {
+    const copyDir = path.resolve(getCopyDir());
+    const offDir = path.resolve(getOfficialDir());
+    if (!copyDir || copyDir.toLowerCase() === offDir.toLowerCase()) return;
+    const copyExePath = path.join(copyDir, 'Antigravity.exe');
+    if (!fs.existsSync(copyExePath)) return;
+    await updateDesktopShortcutIcon({
+      iconPath: currentConfig?.appearance?.customIconPath || '',
+      copyExePath,
+      originalHome,
+      electronShell: shell,
+      appUserModelId: HAKIMI_APP_USER_MODEL_ID,
+      ensureStartMenu: true,
+      createDesktopIfMissing: false,
+    });
+  } catch {}
+}
+
 if (typeof app.whenReady === 'function') {
   void app.whenReady().then(() => {
     setupOfficialI18nRedirect();
+    void ensureWindowsNotificationShortcuts();
   }).catch(() => {});
 }
 
@@ -1668,6 +1741,8 @@ ipcMain.handle('hakimi:pick-custom-icon', async (event) => {
       iconPath: installedPath,
       copyExePath: path.join(getCopyDir(), 'Antigravity.exe'),
       originalHome,
+      electronShell: shell,
+      appUserModelId: HAKIMI_APP_USER_MODEL_ID,
     });
     const state = buildStatePayload(event.sender);
     broadcastConfigState();
@@ -1705,6 +1780,8 @@ ipcMain.handle('hakimi:reset-custom-icon', async (event) => {
     iconPath: '',
     copyExePath: path.join(getCopyDir(), 'Antigravity.exe'),
     originalHome,
+    electronShell: shell,
+    appUserModelId: HAKIMI_APP_USER_MODEL_ID,
   });
   const state = buildStatePayload(event.sender);
   broadcastConfigState();
@@ -1713,15 +1790,132 @@ ipcMain.handle('hakimi:reset-custom-icon', async (event) => {
 
 // ---------------- 阶段 4：双源更新检查（官方客户端联网+本地预检 + GitHub 增强脚本只读检查） ----------------
 
-function buildLocalRepoUpdateCommand(cliDir) {
-  if (!cliDir) return { hasGitRepo: false, updateCommand: '' };
-  const hasGitRepo = fs.existsSync(path.join(cliDir, '.git'));
-  if (!hasGitRepo) return { hasGitRepo: false, updateCommand: '' };
-  const psDir = "'" + String(cliDir).replace(/'/g, "''") + "'";
-  return {
-    hasGitRepo: true,
-    updateCommand: `Set-Location -LiteralPath ${psDir}; git pull; .\\update-hakimi.cmd`,
-  };
+function readLocalGitInfo(cliDir) {
+  const empty = { hasGitRepo: false, branch: '', sha: '', originRepo: '' };
+  if (!cliDir) return empty;
+  try {
+    let gitDir = path.join(cliDir, '.git');
+    if (!fs.existsSync(gitDir)) return empty;
+    const st = fs.statSync(gitDir);
+    if (st.isFile()) {
+      const ptr = fs.readFileSync(gitDir, 'utf8').trim();
+      const m = ptr.match(/^gitdir:\s*(.+)$/i);
+      if (!m) return empty;
+      gitDir = path.resolve(cliDir, m[1].trim());
+    }
+    const headPath = path.join(gitDir, 'HEAD');
+    if (!fs.existsSync(headPath)) return { ...empty, hasGitRepo: true };
+    const headRaw = fs.readFileSync(headPath, 'utf8').trim();
+    let branch = '';
+    let sha = '';
+    if (headRaw.startsWith('ref:')) {
+      const refRel = headRaw.slice(4).trim();
+      if (refRel.startsWith('refs/heads/')) {
+        branch = refRel.slice('refs/heads/'.length);
+      }
+      const refFile = path.join(gitDir, ...refRel.split('/'));
+      if (fs.existsSync(refFile)) {
+        sha = fs.readFileSync(refFile, 'utf8').trim().slice(0, 12);
+      } else {
+        const packedPath = path.join(gitDir, 'packed-refs');
+        if (fs.existsSync(packedPath)) {
+          for (const line of fs.readFileSync(packedPath, 'utf8').split(/\r?\n/)) {
+            const t = line.trim();
+            if (!t || t.startsWith('#') || t.startsWith('^')) continue;
+            const [candSha, candRef] = t.split(/\s+/);
+            if (candRef === refRel && candSha) {
+              sha = candSha.slice(0, 12);
+              break;
+            }
+          }
+        }
+      }
+    } else if (/^[0-9a-f]{7,40}$/i.test(headRaw)) {
+      sha = headRaw.slice(0, 12);
+    }
+
+    let originRepo = '';
+    const cfgPath = path.join(gitDir, 'config');
+    if (fs.existsSync(cfgPath)) {
+      const cfgText = fs.readFileSync(cfgPath, 'utf8');
+      const secMatch = cfgText.match(/\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/i);
+      if (secMatch) {
+        const urlMatch = secMatch[1].match(/^\s*url\s*=\s*(.+)$/m);
+        if (urlMatch) {
+          originRepo = normalizeGithubRepo(urlMatch[1].trim());
+        }
+      }
+    }
+    return { hasGitRepo: true, branch, sha, originRepo };
+  } catch {
+    return empty;
+  }
+}
+
+function buildLocalRepoUpdateCommand(cliDir, targetRepo) {
+  const validRepo = normalizeGithubRepo(targetRepo);
+  const gitInfo = readLocalGitInfo(cliDir);
+  if (cliDir && gitInfo.hasGitRepo) {
+    const psDir = "'" + String(cliDir).replace(/'/g, "''") + "'";
+    const useExplicitRepo = Boolean(
+      validRepo && gitInfo.originRepo && gitInfo.originRepo.toLowerCase() !== validRepo.toLowerCase()
+    );
+    const pullCmd = useExplicitRepo ? `git pull https://github.com/${validRepo}.git` : 'git pull';
+    return {
+      hasGitRepo: true,
+      mode: 'git',
+      localBranch: gitInfo.branch,
+      localSha: gitInfo.sha,
+      updateCommand: `Set-Location -LiteralPath ${psDir}; ${pullCmd}; if ($LASTEXITCODE -eq 0) { .\\update-hakimi.cmd }`,
+    };
+  }
+  if (cliDir && validRepo) {
+    const psDir = "'" + String(cliDir).replace(/'/g, "''") + "'";
+    const zipUrl = `https://github.com/${validRepo}/archive/HEAD.zip`;
+    return {
+      hasGitRepo: false,
+      mode: 'zip',
+      localBranch: '',
+      localSha: '',
+      updateCommand: [
+        `Set-Location -LiteralPath ${psDir}`,
+        "$z = Join-Path $env:TEMP 'hakimi-update.zip'",
+        "$d = Join-Path $env:TEMP 'hakimi-update-src'",
+        `Invoke-WebRequest -Uri '${zipUrl}' -OutFile $z`,
+        'Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue',
+        'Expand-Archive -LiteralPath $z -DestinationPath $d -Force',
+        '$inner = Get-ChildItem -LiteralPath $d -Directory | Select-Object -First 1',
+        "if ($inner) { Copy-Item -Path (Join-Path $inner.FullName '*') -Destination . -Recurse -Force }",
+        '.\\update-hakimi.cmd',
+      ].join('; '),
+    };
+  }
+  if (validRepo) {
+    const folder = validRepo.split('/')[1] || 'antigravity-hakimi-windows';
+    return {
+      hasGitRepo: false,
+      mode: 'clone',
+      localBranch: '',
+      localSha: '',
+      updateCommand: `git clone https://github.com/${validRepo}.git; if ($LASTEXITCODE -eq 0) { Set-Location -LiteralPath '.\\${folder}'; .\\update-hakimi.cmd }`,
+    };
+  }
+  return { hasGitRepo: false, mode: '', localBranch: '', localSha: '', updateCommand: '' };
+}
+
+async function resolveSystemHttpProxyForGithub() {
+  try {
+    if (!session || !session.defaultSession || typeof session.defaultSession.resolveProxy !== 'function') {
+      return '';
+    }
+    const raw = await session.defaultSession.resolveProxy('https://api.github.com');
+    const first = String(raw || '').split(';')[0].trim();
+    const m = first.match(/^PROXY\s+([^\s;]+)$/i);
+    if (!m) return '';
+    return normalizeProxyUrl(`http://${m[1]}`);
+  } catch {
+    return '';
+  }
 }
 
 function triggerOnlineOfficialCheckBrief(timeoutMs = 3500) {
@@ -1776,7 +1970,7 @@ function triggerOnlineOfficialCheckBrief(timeoutMs = 3500) {
   });
 }
 
-ipcMain.handle('hakimi:dual-update-check', async (event) => {
+ipcMain.handle('hakimi:dual-update-check', async (event, draftInput) => {
   requireLocalHub(event);
   if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
     throw new Error('Remote SSH 远端窗口不支持检查本机更新');
@@ -1784,8 +1978,56 @@ ipcMain.handle('hakimi:dual-update-check', async (event) => {
   const cliDir = getHakimiCliDir();
   const officialDir = getOfficialDir();
   const currentVersion = app.getVersion();
-  const repo = currentConfig?.updater?.githubRepo || '';
-  const proxyUrl = currentConfig?.proxy?.enabled ? currentConfig.proxy.url : '';
+
+  const hasDraftRepo = Boolean(draftInput && typeof draftInput === 'object' && typeof draftInput.githubRepo === 'string');
+  const rawRepo = hasDraftRepo
+    ? draftInput.githubRepo.trim()
+    : String(currentConfig?.updater?.githubRepo || '').trim();
+  const normalizedRepo = rawRepo ? normalizeGithubRepo(rawRepo) : '';
+
+  const useCustomProxy = Boolean(
+    draftInput && typeof draftInput === 'object' && typeof draftInput.proxyEnabled === 'boolean'
+      ? draftInput.proxyEnabled
+      : currentConfig?.proxy?.enabled
+  );
+  const rawCustomProxy = Boolean(draftInput && typeof draftInput === 'object' && typeof draftInput.proxyUrl === 'string')
+    ? draftInput.proxyUrl
+    : String(currentConfig?.proxy?.url || '');
+
+  let effectiveProxyUrl = '';
+  let customProxyError = '';
+  if (useCustomProxy) {
+    const cleanProxy = normalizeProxyUrl(rawCustomProxy);
+    if (!cleanProxy) {
+      customProxyError = '网络代理地址格式无效（仅支持无认证 HTTP 代理，如 http://127.0.0.1:7897）';
+    } else {
+      effectiveProxyUrl = cleanProxy;
+    }
+  } else {
+    effectiveProxyUrl = await resolveSystemHttpProxyForGithub();
+  }
+
+  let githubTask;
+  if (!rawRepo) {
+    githubTask = Promise.resolve({ ok: false, configured: false, reason: '未填写 GitHub 仓库（留空则仅检查官方客户端）' });
+  } else if (!normalizedRepo) {
+    githubTask = Promise.resolve({
+      ok: false,
+      configured: true,
+      invalidFormat: true,
+      repo: rawRepo.slice(0, 120),
+      reason: '仓库地址格式无效，请填写 owner/repo 或 https://github.com/owner/repo',
+    });
+  } else if (customProxyError) {
+    githubTask = Promise.resolve({
+      ok: false,
+      configured: true,
+      repo: normalizedRepo,
+      reason: customProxyError,
+    });
+  } else {
+    githubTask = checkGithubUpdates({ githubRepo: normalizedRepo, proxyUrl: effectiveProxyUrl });
+  }
 
   const [officialLocal, onlineRes, githubRaw] = await Promise.all([
     checkOfficialCompatibility({
@@ -1795,9 +2037,7 @@ ipcMain.handle('hakimi:dual-update-check', async (event) => {
       originalHome,
     }),
     triggerOnlineOfficialCheckBrief(3500),
-    repo
-      ? checkGithubUpdates({ githubRepo: repo, proxyUrl })
-      : Promise.resolve({ ok: false, configured: false, reason: '未填写 GitHub 仓库（留空则仅检查官方客户端）' }),
+    githubTask,
   ]);
 
   let official = officialLocal;
@@ -1839,12 +2079,17 @@ ipcMain.handle('hakimi:dual-update-check', async (event) => {
     }
   }
 
-  const repoCmdInfo = buildLocalRepoUpdateCommand(cliDir);
+  const repoCmdInfo = buildLocalRepoUpdateCommand(cliDir, normalizedRepo);
+  const savedRepo = String(currentConfig?.updater?.githubRepo || '').trim();
   const github = {
     ...githubRaw,
     cliDir,
     hasGitRepo: repoCmdInfo.hasGitRepo,
+    updateMode: repoCmdInfo.mode,
+    localBranch: repoCmdInfo.localBranch,
+    localSha: repoCmdInfo.localSha,
     updateCommand: repoCmdInfo.updateCommand,
+    unsavedRepo: Boolean(normalizedRepo && normalizedRepo.toLowerCase() !== savedRepo.toLowerCase()),
   };
 
   return { official, github };
@@ -1872,14 +2117,18 @@ ipcMain.handle('hakimi:dual-update-apply-official', async (event) => {
   });
 });
 
-ipcMain.handle('hakimi:open-github-release', async (event, rawUrl) => {
+ipcMain.handle('hakimi:open-github-release', async (event, payload) => {
   requireLocalHub(event);
   if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
     return { ok: false, error: 'Remote SSH 远端窗口不支持打开本机外部链接' };
   }
-  const repo = currentConfig?.updater?.githubRepo || '';
+  const rawUrl = typeof payload === 'string' ? payload : String(payload?.url || '');
+  const candidateRepo = typeof payload === 'object' && payload && typeof payload.repo === 'string'
+    ? normalizeGithubRepo(payload.repo)
+    : '';
+  const repo = candidateRepo || currentConfig?.updater?.githubRepo || '';
   if (!repo) return { ok: false, error: '未配置 GitHub 仓库' };
-  // 严格按主进程已保存仓库名校验，仅允许打开该仓库的 releases / commit 页面（P0-01）
+  // 严格按已校验的 GitHub 仓库名约束，仅允许打开该仓库主页 / releases / commit 页面（P0-01）
   const safeUrl = validateSafeGithubPageUrl(rawUrl, repo);
   if (!safeUrl) return { ok: false, error: 'GitHub 仓库配置无效' };
   await shell.openExternal(safeUrl);

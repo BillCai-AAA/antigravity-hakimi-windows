@@ -104,47 +104,154 @@ function execPowerShellAsync(script, timeout = 8000) {
   });
 }
 
-async function resolveRealDesktopDir(originalHome) {
+const { HAKIMI_APP_USER_MODEL_ID, HAKIMI_SHORTCUT_NAME } = require('./hakimi-config.cjs');
+
+let cachedShellFolders = null;
+
+async function resolveRealShellFolders(originalHome) {
+  if (cachedShellFolders) return cachedShellFolders;
+  let desktop = originalHome ? path.join(originalHome, 'Desktop') : '';
+  const appData = process.env.APPDATA || (originalHome ? path.join(originalHome, 'AppData', 'Roaming') : '');
+  let programs = appData ? path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs') : '';
   try {
     const ps = [
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-      "$p = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders' -Name Desktop -ErrorAction SilentlyContinue).Desktop",
-      'Write-Output $p',
+      "$k = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders' -ErrorAction SilentlyContinue",
+      "Write-Output ('DESKTOP=' + $k.Desktop)",
+      "Write-Output ('PROGRAMS=' + $k.Programs)",
     ].join('; ');
     const res = await execPowerShellAsync(ps, 5000);
-    const out = res.stdout.trim().split(/\r?\n/).pop();
-    if (out && fs.existsSync(out) && !out.toLowerCase().includes('antigravity hakimi')) {
-      return out;
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith('DESKTOP=')) {
+        const v = line.slice('DESKTOP='.length).trim();
+        if (v && fs.existsSync(v) && !v.toLowerCase().includes('antigravity hakimi')) desktop = v;
+      } else if (line.startsWith('PROGRAMS=')) {
+        const v = line.slice('PROGRAMS='.length).trim();
+        if (v && fs.existsSync(v) && !v.toLowerCase().includes('antigravity hakimi')) programs = v;
+      }
     }
   } catch {}
-  return originalHome ? path.join(originalHome, 'Desktop') : '';
+  cachedShellFolders = { desktop, programs };
+  return cachedShellFolders;
+}
+
+async function resolveRealDesktopDir(originalHome) {
+  const folders = await resolveRealShellFolders(originalHome);
+  return folders.desktop;
+}
+
+function upsertElectronShortcut(electronShell, lnkPath, { target, cwd, icon, appUserModelId, createIfMissing }) {
+  if (!electronShell || typeof electronShell.writeShortcutLink !== 'function' || !lnkPath) return false;
+  const exists = fs.existsSync(lnkPath);
+  if (!exists && !createIfMissing) return false;
+  try {
+    if (exists && typeof electronShell.readShortcutLink === 'function') {
+      try {
+        const cur = electronShell.readShortcutLink(lnkPath);
+        if (
+          cur &&
+          String(cur.target || '').toLowerCase() === String(target || '').toLowerCase() &&
+          String(cur.cwd || '').toLowerCase() === String(cwd || '').toLowerCase() &&
+          String(cur.icon || '').toLowerCase() === String(icon || '').toLowerCase() &&
+          cur.appUserModelId === appUserModelId
+        ) {
+          return true;
+        }
+      } catch {}
+    }
+    fs.mkdirSync(path.dirname(lnkPath), { recursive: true });
+    const opts = {
+      target,
+      cwd,
+      description: 'Antigravity 哈基米',
+      icon,
+      iconIndex: 0,
+      appUserModelId,
+    };
+    const ok = electronShell.writeShortcutLink(lnkPath, exists ? 'update' : 'create', opts);
+    if (!ok) {
+      return Boolean(electronShell.writeShortcutLink(lnkPath, 'create', opts));
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * 异步更新桌面快捷方式「Antigravity 哈基米.lnk」图标（不阻塞主进程，P2-01）
+ * 同步维护开始菜单与桌面快捷方式图标及独立 AppUserModelID（使 Windows 系统通知归属并点击唤起哈基米）。
+ * - 开始菜单快捷方式：若不存在则自动创建（Windows Toast 通知点击路由必需）；
+ * - 桌面快捷方式：默认仅在已存在时更新（不强行重建用户主动删掉的桌面图标）。
  */
-async function updateDesktopShortcutIcon({ iconPath, copyExePath, originalHome }) {
+async function updateDesktopShortcutIcon({
+  iconPath,
+  copyExePath,
+  originalHome,
+  electronShell = null,
+  appUserModelId = HAKIMI_APP_USER_MODEL_ID,
+  ensureStartMenu = true,
+  createDesktopIfMissing = false,
+}) {
   try {
-    const desktop = await resolveRealDesktopDir(originalHome);
-    if (!desktop) return { updated: false, reason: 'desktop-not-found' };
-    const lnk = path.join(desktop, 'Antigravity 哈基米.lnk');
-    if (!fs.existsSync(lnk)) return { updated: false, reason: 'shortcut-not-found' };
-    const targetIcon = iconPath && fs.existsSync(iconPath)
-      ? `${iconPath},0`
-      : copyExePath
-        ? `${copyExePath},0`
-        : '';
-    if (!targetIcon) return { updated: false, reason: 'no-icon-target' };
+    if (process.platform !== 'win32' || !copyExePath || !fs.existsSync(copyExePath)) {
+      return { updated: false, reason: 'exe-not-found' };
+    }
+    const { desktop, programs } = await resolveRealShellFolders(originalHome);
+    const effectiveIcon = iconPath && fs.existsSync(iconPath) ? iconPath : copyExePath;
+    const cwd = path.dirname(copyExePath);
+    const desktopLnk = desktop ? path.join(desktop, HAKIMI_SHORTCUT_NAME) : '';
+    const startMenuLnk = ensureStartMenu && programs ? path.join(programs, HAKIMI_SHORTCUT_NAME) : '';
+
+    if (electronShell && typeof electronShell.writeShortcutLink === 'function') {
+      const startOk = startMenuLnk
+        ? upsertElectronShortcut(electronShell, startMenuLnk, {
+            target: copyExePath,
+            cwd,
+            icon: effectiveIcon,
+            appUserModelId,
+            createIfMissing: true,
+          })
+        : false;
+      const deskExists = Boolean(desktopLnk && fs.existsSync(desktopLnk));
+      const deskOk = desktopLnk
+        ? upsertElectronShortcut(electronShell, desktopLnk, {
+            target: copyExePath,
+            cwd,
+            icon: effectiveIcon,
+            appUserModelId,
+            createIfMissing: createDesktopIfMissing,
+          })
+        : false;
+      return {
+        updated: Boolean((deskExists ? deskOk : true) && (startMenuLnk ? startOk : true)),
+        shortcut: desktopLnk,
+        startMenuShortcut: startMenuLnk,
+      };
+    }
+
+    const targets = [];
+    if (startMenuLnk) targets.push({ lnk: startMenuLnk, create: true });
+    if (desktopLnk && (createDesktopIfMissing || fs.existsSync(desktopLnk))) {
+      targets.push({ lnk: desktopLnk, create: true });
+    }
+    if (!targets.length) return { updated: false, reason: 'shortcut-not-found' };
 
     const esc = (s) => "'" + String(s).replace(/'/g, "''") + "'";
-    const ps = [
-      '$ws = New-Object -ComObject WScript.Shell',
-      `$s = $ws.CreateShortcut(${esc(lnk)})`,
-      `$s.IconLocation = ${esc(targetIcon)}`,
-      '$s.Save()',
-    ].join('; ');
-    const res = await execPowerShellAsync(ps, 8000);
-    return { updated: res.ok, shortcut: lnk };
+    const iconLoc = `${effectiveIcon},0`;
+    const cmds = ['$ws = New-Object -ComObject WScript.Shell'];
+    for (const item of targets) {
+      cmds.push(
+        `$d = Split-Path -Parent ${esc(item.lnk)}; if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }`,
+        `$s = $ws.CreateShortcut(${esc(item.lnk)})`,
+        `$s.TargetPath = ${esc(copyExePath)}`,
+        `$s.WorkingDirectory = ${esc(cwd)}`,
+        `$s.IconLocation = ${esc(iconLoc)}`,
+        '$s.Save()'
+      );
+    }
+    const res = await execPowerShellAsync(cmds.join('; '), 8000);
+    return { updated: res.ok, shortcut: desktopLnk, startMenuShortcut: startMenuLnk };
   } catch (e) {
     return { updated: false, reason: String((e && e.message) || e) };
   }
@@ -177,6 +284,7 @@ module.exports = {
   commitStagedIconFile,
   installCustomIconFile,
   removeCustomIconFile,
+  resolveRealShellFolders,
   updateDesktopShortcutIcon,
   applyIconToAllWindows,
 };

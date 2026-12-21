@@ -28,6 +28,7 @@ const OUT = path.join(HERE, 'out');
 const { readAppVersionFromAsar, readFileFromAsar } = require(path.join(INJECT, 'hakimi-asar-reader.cjs'));
 const {
   DEFAULT_REPO_NAME,
+  HAKIMI_SHORTCUT_NAME,
   resolveDataDir,
   getConfigPath,
   readConfig,
@@ -134,10 +135,28 @@ function resolveDesktopDir() {
   return path.join(resolveRealHome(), 'Desktop');
 }
 
+function resolveStartMenuProgramsDir() {
+  if (process.env.HAKIMI_START_MENU_DIR) return path.resolve(process.env.HAKIMI_START_MENU_DIR);
+  const ps = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    "$p = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders' -Name Programs -ErrorAction SilentlyContinue).Programs",
+    "if (-not $p) { $p = [Environment]::GetFolderPath('Programs') }",
+    'Write-Output $p',
+  ].join('; ');
+  const res = spawnSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', windowsHide: true });
+  const detected = String(res.stdout || '').trim().split(/\r?\n/).pop();
+  if (detected && fs.existsSync(detected) && !detected.toLowerCase().includes('antigravity hakimi')) {
+    return detected;
+  }
+  const appData = process.env.APPDATA || path.join(resolveRealHome(), 'AppData', 'Roaming');
+  return path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+}
+
 const OFFICIAL = resolveOfficialDir();
 const COPY = resolveCopyDir();
 const DATA_DIR = resolveDataDir();
-const DESKTOP_LNK = path.join(resolveDesktopDir(), 'Antigravity 哈基米.lnk');
+const DESKTOP_LNK = path.join(resolveDesktopDir(), HAKIMI_SHORTCUT_NAME);
+const START_MENU_LNK = path.join(resolveStartMenuProgramsDir(), HAKIMI_SHORTCUT_NAME);
 
 const HAKIMI_MARKER = '.hakimi-managed';
 
@@ -414,6 +433,7 @@ function cmdCheck() {
   ok('copy dir     : ' + COPY);
   ok('data dir     : ' + DATA_DIR);
   ok('desktop link : ' + DESKTOP_LNK);
+  ok('start menu   : ' + START_MENU_LNK);
 
   console.log('\n=== 1. versions ===');
   const ver = officialVersion();
@@ -836,19 +856,25 @@ function cmdInstall() {
     const exePath = path.join(COPY, 'Antigravity.exe');
     const customIcon = readConfig(DATA_DIR)?.appearance?.customIconPath || '';
     const iconLoc = customIcon && fs.existsSync(customIcon) ? `${customIcon},0` : `${exePath},0`;
-    const ps = [
-      '$sh = New-Object -ComObject WScript.Shell',
-      `$s = $sh.CreateShortcut(${psQuote(DESKTOP_LNK)})`,
+    try { fs.mkdirSync(path.dirname(START_MENU_LNK), { recursive: true }); } catch {}
+    const buildShortcutCmd = (lnkPath) => [
+      `$s = $sh.CreateShortcut(${psQuote(lnkPath)})`,
       `$s.TargetPath = ${psQuote(exePath)}`,
       `$s.WorkingDirectory = ${psQuote(COPY)}`,
+      `$s.Description = 'Antigravity 哈基米'`,
       `$s.IconLocation = ${psQuote(iconLoc)}`,
       '$s.Save()',
     ].join('; ');
+    const ps = [
+      '$sh = New-Object -ComObject WScript.Shell',
+      buildShortcutCmd(DESKTOP_LNK),
+      buildShortcutCmd(START_MENU_LNK),
+    ].join('; ');
     const lnkRes = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
     if (lnkRes.status === 0) {
-      ok('desktop shortcut updated (direct launch, no console window): ' + DESKTOP_LNK);
+      ok('desktop & start-menu shortcuts updated (direct launch, notification routing ready): ' + DESKTOP_LNK);
     } else {
-      warn('desktop shortcut update failed (copy itself is ready): ' + String(lnkRes.stderr || '').trim().slice(0, 120));
+      warn('shortcut update failed (copy itself is ready): ' + String(lnkRes.stderr || '').trim().slice(0, 120));
     }
   } catch (e) {
     // 若交换阶段或交换后关键步骤失败，自动将新副本移回 staging 并把旧副本还原回原位（P0-06）
@@ -918,6 +944,7 @@ function cmdStatus() {
       : 'NOT PATCHED (run install) [!!]';
   console.log('free-tier patch : ' + ftState);
   console.log('desktop icon    : ' + (fs.existsSync(DESKTOP_LNK) ? 'present (' + DESKTOP_LNK + ')' : 'MISSING'));
+  console.log('start menu icon : ' + (fs.existsSync(START_MENU_LNK) ? 'present (' + START_MENU_LNK + ')' : 'MISSING'));
 }
 
 function cmdUninstall() {
@@ -977,6 +1004,17 @@ function cmdUninstall() {
     }
   } else {
     info('桌面快捷方式不存在，无需移除：' + DESKTOP_LNK);
+  }
+
+  if (fs.existsSync(START_MENU_LNK)) {
+    try {
+      fs.unlinkSync(START_MENU_LNK);
+      ok('已移除开始菜单快捷方式：' + START_MENU_LNK);
+    } catch (e) {
+      warn('移除开始菜单快捷方式失败（可手动删除）：' + START_MENU_LNK + ' (' + e.message + ')');
+    }
+  } else {
+    info('开始菜单快捷方式不存在，无需移除：' + START_MENU_LNK);
   }
 
   console.log('\n卸载完成：');
