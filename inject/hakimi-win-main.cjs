@@ -31,6 +31,7 @@ const {
   validateSafeGithubPageUrl,
 } = require('./hakimi-updater-dual.cjs');
 const {
+  DEFAULT_NO_PROXY,
   HAKIMI_APP_USER_MODEL_ID,
   resolveDataDir,
   getConfigPath,
@@ -785,6 +786,7 @@ function setupHakimiUpdater(deps) {
     autoUpdater,
     getLastState,
     UpdateState,
+    syncPendingStateToUi,
   };
 
   return bridge;
@@ -1158,6 +1160,16 @@ app.on('browser-window-created', (_event, win) => {
   win.once('ready-to-show', () => applyConfiguredIcon(win));
 });
 
+function isProxyRestartPending(cfg, bootState) {
+  const activeNow = Boolean(cfg?.proxy?.enabled && cfg?.proxy?.url);
+  const activeBoot = Boolean(bootState?.applied && bootState?.url);
+  if (activeNow !== activeBoot) return true;
+  if (!activeNow) return false;
+  const curNoProxy = String(cfg.proxy.noProxy || DEFAULT_NO_PROXY).trim() || DEFAULT_NO_PROXY;
+  const bootNoProxy = String(bootState.noProxy || DEFAULT_NO_PROXY).trim() || DEFAULT_NO_PROXY;
+  return cfg.proxy.url !== bootState.url || curNoProxy !== bootNoProxy;
+}
+
 function buildStatePayload(webContents) {
   const remote = webContents ? getRemoteWindowInfo(webContents) : { isRemoteWindow: false, remoteHostId: '' };
   return {
@@ -1169,6 +1181,7 @@ function buildStatePayload(webContents) {
     cliDir: getHakimiCliDir(),
     officialDir: getOfficialDir(),
     proxyApplied: bootProxyState,
+    proxyRestartPending: isProxyRestartPending(currentConfig, bootProxyState),
     blockedStatus: readBlockedStatus(),
     officialTheme: readOfficialThemeSeeds(),
     isRemoteWindow: remote.isRemoteWindow,
@@ -1198,34 +1211,102 @@ ipcMain.handle('hakimi:get-state', (event) => {
   return buildStatePayload(event.sender);
 });
 
-ipcMain.handle('hakimi:save-config', (event, nextConfig) => {
-  requireLocalHub(event);
-  if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
-    throw new Error('Remote SSH 远端窗口不允许修改本机全局配置');
+function mergeConfigPatch(baseCfg, patch) {
+  const next = JSON.parse(JSON.stringify(baseCfg));
+  if (!patch || typeof patch !== 'object') return next;
+
+  if (patch.i18n && typeof patch.i18n === 'object') {
+    next.i18n = { ...(next.i18n || {}), ...patch.i18n };
   }
+  if (patch.proxy && typeof patch.proxy === 'object') {
+    next.proxy = { ...(next.proxy || {}), ...patch.proxy };
+  }
+  if (patch.updater && typeof patch.updater === 'object') {
+    next.updater = { ...(next.updater || {}), ...patch.updater };
+  }
+  if (patch.usage && typeof patch.usage === 'object' && patch.usage.sources && typeof patch.usage.sources === 'object') {
+    next.usage = {
+      ...(next.usage || {}),
+      sources: {
+        ...((next.usage && next.usage.sources) || {}),
+        ...patch.usage.sources,
+      },
+    };
+  }
+  if (patch.modules && typeof patch.modules === 'object') {
+    next.modules = { ...(next.modules || {}), ...patch.modules };
+  }
+  if (patch.quota && typeof patch.quota === 'object') {
+    const prevSc = next.quota?.shortcuts || {};
+    const patchSc = patch.quota.shortcuts || {};
+    const mergedDirect = { ...(prevSc.directModels || {}) };
+    if (patchSc.directModels && typeof patchSc.directModels === 'object') {
+      for (const [slot, val] of Object.entries(patchSc.directModels)) {
+        if (val) mergedDirect[slot] = val;
+        else delete mergedDirect[slot];
+      }
+    }
+    next.quota = {
+      ...next.quota,
+      ...patch.quota,
+      shortcuts: {
+        ...prevSc,
+        ...patchSc,
+        directModels: mergedDirect,
+      },
+    };
+  }
+  return next;
+}
+
+function commitConfigUpdate(event, nextConfig) {
   const check = validateConfigBeforeSave(nextConfig);
   if (!check.ok) {
     throw new Error(check.error);
   }
-  const prevProxyKey = JSON.stringify(currentConfig.proxy);
-  const prevUpdaterEnabled = currentConfig.updater.enabled;
+  const prevUpdaterEnabled = Boolean(currentConfig.updater.enabled);
   const prevI18nEnabled = currentConfig.i18n.enabled !== false;
   currentConfig = saveConfig(nextConfig, dataDir);
-  const nextProxyKey = JSON.stringify(currentConfig.proxy);
   const nextI18nEnabled = currentConfig.i18n.enabled !== false;
   if (prevI18nEnabled !== nextI18nEnabled) {
     try {
       void session?.defaultSession?.clearCache?.().catch(() => {});
     } catch {}
   }
-  const requiresRestart =
-    prevProxyKey !== nextProxyKey || prevUpdaterEnabled !== currentConfig.updater.enabled;
+  if (prevUpdaterEnabled !== Boolean(currentConfig.updater.enabled)) {
+    try {
+      if (activeUpdaterContext && activeUpdaterContext.autoUpdater) {
+        activeUpdaterContext.autoUpdater.autoDownload = Boolean(currentConfig.updater.enabled);
+      }
+      if (currentConfig.updater.enabled && activeUpdaterContext && typeof activeUpdaterContext.syncPendingStateToUi === 'function') {
+        activeUpdaterContext.syncPendingStateToUi();
+      }
+    } catch {}
+  }
+  const requiresRestart = isProxyRestartPending(currentConfig, bootProxyState);
   const state = buildStatePayload(event.sender);
   broadcastConfigState();
   return {
     state,
     requiresRestart,
   };
+}
+
+ipcMain.handle('hakimi:save-config', (event, nextConfig) => {
+  requireLocalHub(event);
+  if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
+    throw new Error('Remote SSH 远端窗口不允许修改本机全局配置');
+  }
+  return commitConfigUpdate(event, nextConfig);
+});
+
+ipcMain.handle('hakimi:patch-config', (event, patch) => {
+  requireLocalHub(event);
+  if (getRemoteWindowInfo(event.sender).isRemoteWindow) {
+    throw new Error('Remote SSH 远端窗口不允许修改本机全局配置');
+  }
+  const next = mergeConfigPatch(currentConfig, patch);
+  return commitConfigUpdate(event, next);
 });
 
 ipcMain.handle('hakimi:relaunch', (event) => {

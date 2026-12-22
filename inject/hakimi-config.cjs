@@ -189,9 +189,16 @@ function normalizeCustomDirs(list) {
  */
 function validateConfigBeforeSave(input) {
   if (!input || typeof input !== 'object') return { ok: true };
-  if (input.proxy && typeof input.proxy === 'object' && input.proxy.enabled) {
+  if (input.proxy && typeof input.proxy === 'object') {
     const rawUrl = String(input.proxy.url || '').trim();
-    if (!rawUrl || !normalizeProxyUrl(rawUrl)) {
+    if (input.proxy.enabled) {
+      if (!rawUrl || !normalizeProxyUrl(rawUrl)) {
+        return {
+          ok: false,
+          error: '代理地址无效：仅支持无认证 HTTP 代理（例如 http://127.0.0.1:7897），不支持带账号密码或 HTTPS/SOCKS5 协议；已保留原配置。',
+        };
+      }
+    } else if (rawUrl && !normalizeProxyUrl(rawUrl)) {
       return {
         ok: false,
         error: '代理地址无效：仅支持无认证 HTTP 代理（例如 http://127.0.0.1:7897），不支持带账号密码或 HTTPS/SOCKS5 协议；已保留原配置。',

@@ -283,8 +283,9 @@
       ? window.__HAKIMI_BOOT_INFO__
       : ipcRenderer.sendSync('hakimi:get-boot-config');
   } catch {}
-  let draftConfig = null;
-  let draftDirty = false;
+  const pageBootI18nEnabled = cachedBootInfo?.config?.i18n?.enabled !== false;
+  const activeTextFlushers = new Set();
+  let patchQueue = Promise.resolve();
   let recordingKey = '';
   let activeKeyHandler = null;
   let shortcutSearchQuery = '';
@@ -295,6 +296,34 @@
     effortUp: 'Alt+Shift+ArrowUp',
     effortDown: 'Alt+Shift+ArrowDown',
   };
+
+  function syncI18nRuntimeConfig(cfg) {
+    if (!cfg || !cfg.i18n || !window.__AGY_I18N_CONFIG__) return;
+    window.__AGY_I18N_CONFIG__.enabled = cfg.i18n.enabled !== false;
+    window.__AGY_I18N_CONFIG__.language = cfg.i18n.enabled !== false ? 'zh-CN' : 'en';
+    window.__AGY_I18N_CONFIG__.brandTitle = cfg.i18n.brandTitle || 'hakimi';
+  }
+
+  function clearTextFlushers() {
+    for (const flusher of [...activeTextFlushers]) {
+      try { flusher.cancel?.(); } catch {}
+    }
+    activeTextFlushers.clear();
+  }
+
+  async function flushPendingTextInputs() {
+    const tasks = [];
+    for (const flusher of [...activeTextFlushers]) {
+      try {
+        const res = flusher.flush?.();
+        if (res && typeof res.then === 'function') tasks.push(res);
+      } catch {}
+    }
+    if (tasks.length) {
+      await Promise.allSettled(tasks);
+    }
+    await patchQueue.catch(() => {});
+  }
 
   function formatComboDisplay(combo) {
     return String(combo || '')
@@ -322,7 +351,7 @@
    * 渲染与原生 Antigravity 一致的胶囊下拉选择器（圆角胶囊触发器 + 浮出圆角卡片菜单 + 选中 ✓）。
    * options: Array<{ value: string, label: string, desc?: string }>
    */
-  function renderPillSelect(id, options, selectedValue, extraAttrs = '') {
+  function renderPillSelect(id, options, selectedValue, extraAttrs = '', disabled = false) {
     const cur = options.find((o) => o.value === selectedValue) || options[0] || { value: '', label: '' };
     const menuItems = options.map((o) => {
       const active = o.value === cur.value;
@@ -338,7 +367,7 @@
     }).join('');
     return `
       <div class="h-select"${id ? ` id="${id}"` : ''}${extraAttrs ? ' ' + extraAttrs : ''} data-value="${escHtml(cur.value)}">
-        <button type="button" class="select-trigger" aria-haspopup="listbox" aria-expanded="false">
+        <button type="button" class="select-trigger" aria-haspopup="listbox" aria-expanded="false"${disabled ? ' disabled' : ''}>
           <span class="select-trigger-text">${escHtml(cur.label)}</span>
           <span class="select-chevron">${CHEVRON_SVG}</span>
         </button>
@@ -427,13 +456,13 @@
   }
 
   function deactivateHakimiPanel(layout) {
+    void flushPendingTextInputs();
+    clearTextFlushers();
     clearKeyRecorder();
     clearSelectListeners();
     hakimiActive = false;
     currentSubpage = '';
     shortcutSearchQuery = '';
-    draftConfig = null;
-    draftDirty = false;
     for (const navBtn of document.querySelectorAll(`[${NAV_ATTR}="true"]`)) {
       navBtn.setAttribute('aria-selected', 'false');
       navBtn.style.background = '';
@@ -766,7 +795,12 @@
         cursor: pointer;
         transition: background-color 0.15s ease;
       }
-      .select-trigger:hover { background: ${pillHover}; }
+      .select-trigger:hover:not(:disabled) { background: ${pillHover}; }
+      .select-trigger:disabled {
+        background: ${disabledBg};
+        color: ${disabledFg};
+        cursor: not-allowed;
+      }
       .select-trigger-text {
         overflow: hidden;
         text-overflow: ellipsis;
@@ -853,6 +887,22 @@
         outline: 2px solid ${accent};
         outline-offset: 0;
         background: ${surface};
+      }
+      input[type="text"]:disabled, input[type="number"]:disabled {
+        background: ${disabledBg};
+        color: ${disabledFg};
+        cursor: not-allowed;
+      }
+      input[type="text"].is-invalid {
+        border-color: ${dark ? '#f87171' : '#dc2626'};
+      }
+      .field-msg {
+        font-size: 12px;
+        line-height: 1.45;
+        color: ${textMuted};
+      }
+      .field-msg.is-error {
+        color: ${dark ? '#f87171' : '#dc2626'};
       }
       .search-box {
         position: relative;
@@ -1154,6 +1204,7 @@
   }
 
   function renderPanel(shadow, state) {
+    clearTextFlushers();
     clearKeyRecorder();
     clearSelectListeners();
     const dark = detectDarkTheme();
@@ -1167,6 +1218,7 @@
     };
 
     const openSubpage = async (pageId) => {
+      await flushPendingTextInputs();
       currentSubpage = pageId;
       if (pageId === 'token-board') {
         renderTokenBoardSubpage(shadow, state, goHome);
@@ -1964,18 +2016,11 @@
   /* ---------------- 主视图：哈基米设置 ---------------- */
 
   function renderMainSettings(shadow, state, openSubpage) {
-    const dark = detectDarkTheme();
     const zh = isZhMode(state);
     const t = (z, e) => tr(zh, z, e);
-    // 若存在未保存草稿，在返回主设置页或更换图标后保留草稿（仅同步最新 appearance/quota，P2-03）
-    if (draftDirty && draftConfig) {
-      draftConfig.appearance = JSON.parse(JSON.stringify(state.config.appearance || {}));
-      draftConfig.quota = JSON.parse(JSON.stringify(state.config.quota || {}));
-    } else {
-      draftConfig = JSON.parse(JSON.stringify(state.config));
-      draftDirty = false;
-    }
-    const cfg = draftConfig;
+    const isRemote = Boolean(state.isRemoteWindow);
+    const roAttr = isRemote ? 'disabled' : '';
+    const cfg = state.config;
 
     const moduleRowsHtml = MODULE_META.map((m) => {
       const enabled = Boolean(cfg.modules[m.key]);
@@ -1989,7 +2034,7 @@
         </div>
         <div class="row-actions">
           ${m.subpage ? `<button type="button" data-open-sub="${escHtml(m.subpage.id)}">${escHtml(subLabel)}</button>` : ''}
-          ${renderSwitch('', enabled, `data-module="${escHtml(m.key)}"`)}
+          ${renderSwitch('', enabled, `data-module="${escHtml(m.key)}"${roAttr ? ' ' + roAttr : ''}`)}
         </div>
       </div>
     `;
@@ -2010,11 +2055,11 @@
               <h1>${t('哈基米设置', 'Hakimi')}</h1>
               <span class="pill">v${escHtml(state.appVersion || '?')}${state.officialVersion ? ` · ${t('官方', 'Official')} v${escHtml(state.officialVersion)}` : ''}</span>
             </div>
-            <p class="subtitle">${t('独立增强配置，不改动官方安装目录。', 'Standalone enhancement settings. Official installation files remain untouched.')}</p>
+            <p class="subtitle">${t('独立增强配置，修改后自动生效，不改动官方安装目录。', 'Standalone enhancement settings. Changes apply automatically without touching official files.')}</p>
           </div>
         </div>
 
-        <div id="remote-notice-banner" class="banner" ${state.isRemoteWindow ? '' : 'hidden'}>
+        <div id="remote-notice-banner" class="banner" ${isRemote ? '' : 'hidden'}>
           <span>${t(
             '当前为 Remote SSH 远端窗口（只读模式）：语言、标题、模型隐藏与快捷键已同步本机设置；如需修改全局配置、切换多账号或同步更新，请在本地桌面窗口中操作。',
             'Remote SSH window (read-only): language, title, model visibility, and shortcuts follow your local settings. Edit global config, accounts, or updates in a local desktop window.'
@@ -2036,20 +2081,20 @@
               <div class="row-label">${t('界面中文', 'Chinese UI')}</div>
               <div class="row-desc">${t('优先加载官方内置中文语言包并补译缺口文案，关闭后恢复官方英文。', 'Load the built-in official Chinese language pack with gap fallbacks. Disable to use official English.')}</div>
             </div>
-            ${renderSwitch('i18n-enabled', Boolean(cfg.i18n.enabled))}
+            ${renderSwitch('i18n-enabled', Boolean(cfg.i18n.enabled), roAttr)}
           </div>
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('应用标题', 'App Title')}</div>
               <div class="row-desc">${t('自定义窗口左上角显示的品牌名称。', 'Customize the brand title shown in the top-left corner.')}</div>
             </div>
-            ${renderPillSelect('i18n-brand', brandOptions, cfg.i18n.brandTitle || 'hakimi')}
+            ${renderPillSelect('i18n-brand', brandOptions, cfg.i18n.brandTitle || 'hakimi', '', isRemote)}
           </div>
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('应用图标', 'App Icon')}</div>
               <div class="row-desc">${
-                state.isRemoteWindow
+                isRemote
                   ? t('仅支持在本地桌面窗口中更改。', 'Available only in local desktop windows.')
                   : cfg.appearance && cfg.appearance.customIconPath
                     ? t('已应用自定义图标。', 'Custom icon applied.')
@@ -2057,8 +2102,8 @@
               }</div>
             </div>
             <div class="btn-group">
-              <button id="btn-pick-icon" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('更改…', 'Change…')}</button>
-              <button id="btn-reset-icon" type="button" ${state.isRemoteWindow || !(cfg.appearance && cfg.appearance.customIconPath) ? 'disabled' : ''}>${t('恢复默认', 'Reset')}</button>
+              <button id="btn-pick-icon" type="button" ${isRemote ? 'disabled' : ''}>${t('更改…', 'Change…')}</button>
+              <button id="btn-reset-icon" type="button" ${isRemote || !(cfg.appearance && cfg.appearance.customIconPath) ? 'disabled' : ''}>${t('恢复默认', 'Reset')}</button>
             </div>
           </div>
         </section>
@@ -2070,20 +2115,17 @@
               <div class="row-label">${t('HTTP 代理', 'HTTP Proxy')}</div>
               <div class="row-desc">${t('为语言服务与更新检查配置无认证 HTTP 代理。', 'Route language server and update checks through an unauthenticated HTTP proxy.')}</div>
             </div>
-            ${renderSwitch('proxy-enabled', Boolean(cfg.proxy.enabled))}
+            ${renderSwitch('proxy-enabled', Boolean(cfg.proxy.enabled), roAttr)}
           </div>
           <div class="field-col">
             <label for="proxy-url" class="row-label">${t('代理地址', 'Proxy URL')}</label>
-            <input id="proxy-url" type="text" placeholder="http://127.0.0.1:7897" value="${escHtml(cfg.proxy.url || '')}" />
-            <div class="row-desc">${
-              state.proxyApplied && state.proxyApplied.applied
-                ? t(`当前状态：${escHtml(state.proxyApplied.url)}`, `Active: ${escHtml(state.proxyApplied.url)}`)
-                : t('当前状态：直连', 'Active: Direct')
-            }</div>
+            <input id="proxy-url" type="text" placeholder="http://127.0.0.1:7897" value="${escHtml(cfg.proxy.url || '')}" ${roAttr} />
+            <div id="proxy-url-msg" class="field-msg" hidden></div>
+            <div id="proxy-status-desc" class="row-desc"></div>
           </div>
           <div class="field-col">
             <label for="proxy-noproxy" class="row-label">${t('以下地址不使用代理', 'Bypass Proxy For')}</label>
-            <input id="proxy-noproxy" type="text" placeholder="localhost,127.0.0.1,::1" value="${escHtml(cfg.proxy.noProxy || '')}" />
+            <input id="proxy-noproxy" type="text" placeholder="localhost,127.0.0.1,::1" value="${escHtml(cfg.proxy.noProxy || '')}" ${roAttr} />
           </div>
         </section>
 
@@ -2101,21 +2143,21 @@
               <div class="row-label">${t('哈基米本机会话', 'Hakimi Local Sessions')}</div>
               <div class="row-desc">${t('统计独立数据目录下的对话记录。', 'Include conversations from the Hakimi data directory.')}</div>
             </div>
-            ${renderSwitch('src-hakimi', Boolean(cfg.usage.sources.hakimi))}
+            ${renderSwitch('src-hakimi', Boolean(cfg.usage.sources.hakimi), roAttr)}
           </div>
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('官方 Antigravity 会话', 'Official Antigravity Sessions')}</div>
               <div class="row-desc">${t('合并统计官方客户端的历史消耗。', 'Include history from the official Antigravity client.')}</div>
             </div>
-            ${renderSwitch('src-official', Boolean(cfg.usage.sources.official))}
+            ${renderSwitch('src-official', Boolean(cfg.usage.sources.official), roAttr)}
           </div>
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('Remote SSH 远端会话', 'Remote SSH Sessions')}</div>
               <div class="row-desc">${t('汇总已同步的远端开发机用量。', 'Include synced usage from remote SSH hosts.')}</div>
             </div>
-            ${renderSwitch('src-ssh', Boolean(cfg.usage.sources.remoteSsh))}
+            ${renderSwitch('src-ssh', Boolean(cfg.usage.sources.remoteSsh), roAttr)}
           </div>
           <div class="field-col">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
@@ -2123,7 +2165,7 @@
                 <div class="row-label">${t('扩展日志目录', 'Additional Log Directories')}</div>
                 <div class="row-desc">${t('添加包含兼容 JSONL 用量日志的外部目录。', 'Add external folders containing compatible JSONL usage logs.')}</div>
               </div>
-              <button id="add-custom-dir" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('添加…', 'Add…')}</button>
+              <button id="add-custom-dir" type="button" ${isRemote ? 'disabled' : ''}>${t('添加…', 'Add…')}</button>
             </div>
             <div id="custom-dir-list" class="dir-list"></div>
           </div>
@@ -2136,7 +2178,7 @@
               <div class="row-label">${t('自动检测官方更新', 'Auto-Check Official Updates')}</div>
               <div class="row-desc">${t('官方发布新版时自动在后台下载并提醒；经你确认后，再检测补丁兼容性并同步升级哈基米副本。', 'Check and download official updates in the background, then verify patches and sync Hakimi after confirmation.')}</div>
             </div>
-            ${renderSwitch('updater-enabled', Boolean(cfg.updater.enabled))}
+            ${renderSwitch('updater-enabled', Boolean(cfg.updater.enabled), roAttr)}
           </div>
           <div class="row">
             <div class="row-info">
@@ -2147,13 +2189,14 @@
                   : t('联网检查官方客户端新版本与补丁兼容性，并只读查询哈基米仓库是否有新版脚本。', 'Check official client updates and patch compatibility, plus read-only Hakimi script updates on GitHub.')
               }</div>
             </div>
-            <button id="btn-check-update" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('检查', 'Check')}</button>
+            <button id="btn-check-update" type="button" ${isRemote ? 'disabled' : ''}>${t('检查', 'Check')}</button>
           </div>
           <div id="dual-update-box" class="field-col" hidden></div>
           <div class="field-col">
             <label for="updater-repo" class="row-label">${t('哈基米更新源（GitHub 仓库，可选）', 'Hakimi Source Repo (GitHub, Optional)')}</label>
             <div class="row-desc">${t('仅用于只读查询哈基米增强脚本是否有新版本（不在后台自动下载执行）；留空则仅检查官方客户端。', 'Read-only check for Hakimi script updates (never auto-executes remote code). Leave blank to check official client only.')}</div>
-            <input id="updater-repo" type="text" placeholder="BillCai-AAA/antigravity-hakimi-windows" value="${escHtml(cfg.updater.githubRepo || '')}" />
+            <input id="updater-repo" type="text" placeholder="BillCai-AAA/antigravity-hakimi-windows" value="${escHtml(cfg.updater.githubRepo || '')}" ${roAttr} />
+            <div id="updater-repo-msg" class="field-msg" hidden></div>
           </div>
         </section>
 
@@ -2164,12 +2207,8 @@
 
         <div class="actions-bar">
           <div class="btn-group">
-            <button id="btn-open-data" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('打开数据目录', 'Open Data Folder')}</button>
-            <button id="btn-relaunch" type="button" ${state.isRemoteWindow ? 'disabled' : ''}>${t('重启应用', 'Restart')}</button>
-          </div>
-          <div class="btn-group">
-            <span id="dirty-hint" class="muted" hidden>${t('有未保存的修改', 'Unsaved changes')}</span>
-            <button id="btn-save" type="button" class="primary" ${state.isRemoteWindow || !draftDirty ? 'disabled' : ''}>${t('保存', 'Save')}</button>
+            <button id="btn-open-data" type="button" ${isRemote ? 'disabled' : ''}>${t('打开数据目录', 'Open Data Folder')}</button>
+            <button id="btn-relaunch" type="button" ${isRemote ? 'disabled' : ''}>${t('重启应用', 'Restart')}</button>
           </div>
         </div>
       </div>
@@ -2180,33 +2219,115 @@
     const statusText = $('status-text');
     const bannerReload = $('banner-reload');
     const bannerRelaunch = $('banner-relaunch');
-    const dirtyHint = $('dirty-hint');
-    const saveBtn = $('btn-save');
     const dirListEl = $('custom-dir-list');
+    const proxyEnabledEl = $('proxy-enabled');
+    const proxyUrlEl = $('proxy-url');
+    const proxyNoProxyEl = $('proxy-noproxy');
+    const proxyUrlMsgEl = $('proxy-url-msg');
+    const proxyStatusDescEl = $('proxy-status-desc');
+    const updaterRepoEl = $('updater-repo');
+    const updaterRepoMsgEl = $('updater-repo-msg');
 
-    function markDirty() {
-      if (state.isRemoteWindow) {
-        showBanner(t('Remote SSH 远端窗口为只读模式，无法修改本机全局配置。', 'Remote SSH windows are read-only and cannot modify local global settings.'));
-        return;
-      }
-      draftDirty = true;
-      dirtyHint.hidden = false;
-      if (saveBtn) saveBtn.disabled = false;
-    }
-    if (draftDirty && !state.isRemoteWindow) {
-      dirtyHint.hidden = false;
-      if (saveBtn) saveBtn.disabled = false;
-    }
+    let transientBannerActive = false;
 
-    function showBanner(text, { reload = false, relaunch = false } = {}) {
+    function showBanner(text, { reload = false, relaunch = false, transient = true } = {}) {
+      transientBannerActive = transient;
       statusText.textContent = text;
       bannerReload.hidden = !reload;
       bannerRelaunch.hidden = !relaunch;
       banner.hidden = false;
     }
 
+    function syncPersistentBanner({ force = false } = {}) {
+      if (transientBannerActive && !force) return;
+      const i18nReloadPending = (state.config?.i18n?.enabled !== false) !== pageBootI18nEnabled;
+      const proxyRestartPending = Boolean(state.proxyRestartPending);
+      if (i18nReloadPending && proxyRestartPending) {
+        showBanner(
+          t('界面语言与代理设置已更新，重启应用后全部生效。', 'Language and proxy settings updated. Restart to apply all changes.'),
+          { relaunch: true, transient: false }
+        );
+      } else if (proxyRestartPending) {
+        showBanner(
+          t('代理设置已更新，重启应用后应用于语言服务。', 'Proxy settings updated. Restart to apply to the language server.'),
+          { relaunch: true, transient: false }
+        );
+      } else if (i18nReloadPending) {
+        showBanner(
+          t('界面语言已更新，刷新页面以完整应用。', 'Interface language updated. Reload to apply across the app.'),
+          { reload: true, transient: false }
+        );
+      } else {
+        transientBannerActive = false;
+        banner.hidden = true;
+      }
+    }
+
+    function updateProxyStatusDesc() {
+      if (!proxyStatusDescEl) return;
+      const applied = state.proxyApplied && state.proxyApplied.applied ? state.proxyApplied.url : '';
+      const activeText = applied || t('直连', 'Direct');
+      if (state.proxyRestartPending) {
+        const nextUrl = state.config?.proxy?.enabled && state.config?.proxy?.url
+          ? state.config.proxy.url
+          : t('直连', 'Direct');
+        proxyStatusDescEl.textContent = t(
+          `当前生效：${activeText}（已改为 ${nextUrl}，重启后生效）`,
+          `Active: ${activeText} (changed to ${nextUrl}, takes effect after restart)`
+        );
+      } else {
+        proxyStatusDescEl.textContent = t(`当前生效：${activeText}`, `Active: ${activeText}`);
+      }
+    }
+
+    function setFieldMsg(inputEl, msgEl, text, { isError = false } = {}) {
+      if (!msgEl) return;
+      if (!text) {
+        msgEl.textContent = '';
+        msgEl.hidden = true;
+        msgEl.classList.remove('is-error');
+        if (inputEl) inputEl.classList.remove('is-invalid');
+        return;
+      }
+      msgEl.textContent = text;
+      msgEl.hidden = false;
+      msgEl.classList.toggle('is-error', isError);
+      if (inputEl) inputEl.classList.toggle('is-invalid', isError);
+    }
+
+    function applyPatch(patch, { onSuccess, onError } = {}) {
+      if (isRemote) {
+        showBanner(t('Remote SSH 远端窗口为只读模式，无法修改本机全局配置。', 'Remote SSH windows are read-only and cannot modify local global settings.'));
+        return Promise.resolve(null);
+      }
+      const run = async () => {
+        try {
+          const result = await ipcRenderer.invoke('hakimi:patch-config', patch);
+          state = result.state;
+          cachedBootInfo = { ...(cachedBootInfo || {}), config: state.config, isRemoteWindow: state.isRemoteWindow };
+          syncI18nRuntimeConfig(state.config);
+          syncNavButtonLabels(state.config);
+          if (typeof onSuccess === 'function') {
+            onSuccess(result);
+          } else {
+            syncPersistentBanner({ force: true });
+          }
+          return result;
+        } catch (err) {
+          if (typeof onError === 'function') {
+            onError(err);
+          } else {
+            showBanner(t('更新设置失败：', 'Failed to update setting: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
+          }
+          return null;
+        }
+      };
+      patchQueue = patchQueue.then(run, run);
+      return patchQueue;
+    }
+
     function renderCustomDirs() {
-      const dirs = cfg.usage.sources.customDirs || [];
+      const dirs = state.config.usage.sources.customDirs || [];
       if (!dirs.length) {
         dirListEl.innerHTML = `<div class="row-desc">${t('未添加目录。', 'No directories added.')}</div>`;
         return;
@@ -2221,15 +2342,27 @@
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.textContent = t('移除', 'Remove');
+        rm.disabled = isRemote;
         rm.addEventListener('click', () => {
-          cfg.usage.sources.customDirs.splice(idx, 1);
-          renderCustomDirs();
-          markDirty();
+          const nextDirs = (state.config.usage.sources.customDirs || []).filter((_d, i) => i !== idx);
+          boardReport = null;
+          void applyPatch(
+            { usage: { sources: { customDirs: nextDirs } } },
+            {
+              onSuccess: () => {
+                renderCustomDirs();
+                syncPersistentBanner({ force: true });
+              },
+            }
+          );
         });
         item.append(span, rm);
         dirListEl.append(item);
       });
     }
+
+    updateProxyStatusDesc();
+    syncPersistentBanner({ force: true });
     renderCustomDirs();
 
     $('open-token-board').addEventListener('click', () => void openSubpage('token-board'));
@@ -2237,30 +2370,291 @@
       subBtn.addEventListener('click', () => void openSubpage(subBtn.dataset.openSub));
     }
 
-    $('i18n-enabled').addEventListener('change', (e) => { cfg.i18n.enabled = e.target.checked; markDirty(); });
+    $('i18n-enabled').addEventListener('change', (e) => {
+      const nextVal = e.target.checked;
+      void applyPatch(
+        { i18n: { enabled: nextVal } },
+        {
+          onSuccess: () => {
+            renderPanel(shadow, state);
+          },
+          onError: (err) => {
+            e.target.checked = Boolean(state.config.i18n.enabled);
+            showBanner(t('更新界面语言失败：', 'Failed to update language: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
+          },
+        }
+      );
+    });
+
     bindPillSelects(shadow, {
       'i18n-brand': (val) => {
-        cfg.i18n.brandTitle = val;
         if (window.__AGY_I18N_CONFIG__) {
-          window.__AGY_I18N_CONFIG__.brandTitle = cfg.i18n.brandTitle;
+          window.__AGY_I18N_CONFIG__.brandTitle = val;
           if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
         }
-        markDirty();
+        void applyPatch(
+          { i18n: { brandTitle: val } },
+          {
+            onSuccess: () => {
+              if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
+              syncPersistentBanner({ force: true });
+            },
+            onError: (err) => {
+              syncI18nRuntimeConfig(state.config);
+              if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
+              renderPanel(shadow, state);
+              const freshBanner = shadow.getElementById('status-banner');
+              const freshTxt = shadow.getElementById('status-text');
+              const freshReload = shadow.getElementById('banner-reload');
+              const freshRelaunch = shadow.getElementById('banner-relaunch');
+              if (freshBanner && freshTxt) {
+                freshTxt.textContent = t('更新应用标题失败：', 'Failed to update title: ') + ((err && err.message) || t('未知错误', 'Unknown error'));
+                if (freshReload) freshReload.hidden = true;
+                if (freshRelaunch) freshRelaunch.hidden = true;
+                freshBanner.hidden = false;
+              }
+            },
+          }
+        );
       },
     });
-    $('proxy-enabled').addEventListener('change', (e) => { cfg.proxy.enabled = e.target.checked; markDirty(); });
-    $('proxy-url').addEventListener('input', (e) => { cfg.proxy.url = e.target.value; markDirty(); });
-    $('proxy-noproxy').addEventListener('input', (e) => { cfg.proxy.noProxy = e.target.value; markDirty(); });
-    $('src-hakimi').addEventListener('change', (e) => { cfg.usage.sources.hakimi = e.target.checked; boardReport = null; markDirty(); });
-    $('src-official').addEventListener('change', (e) => { cfg.usage.sources.official = e.target.checked; boardReport = null; markDirty(); });
-    $('src-ssh').addEventListener('change', (e) => { cfg.usage.sources.remoteSsh = e.target.checked; boardReport = null; markDirty(); });
-    $('updater-enabled').addEventListener('change', (e) => { cfg.updater.enabled = e.target.checked; markDirty(); });
-    $('updater-repo').addEventListener('input', (e) => { cfg.updater.githubRepo = e.target.value; markDirty(); });
+
+    let proxyDebounceTimer = null;
+    const cancelProxyDebounce = () => {
+      if (proxyDebounceTimer) {
+        clearTimeout(proxyDebounceTimer);
+        proxyDebounceTimer = null;
+      }
+    };
+
+    const commitProxy = ({ syncInputs = false, fromToggle = false } = {}) => {
+      cancelProxyDebounce();
+      if (isRemote) return Promise.resolve(null);
+      const wantEnabled = Boolean(proxyEnabledEl.checked);
+      const rawUrl = proxyUrlEl.value.trim();
+      const rawNoProxy = proxyNoProxyEl.value.trim();
+
+      if (wantEnabled && !rawUrl) {
+        setFieldMsg(
+          proxyUrlEl,
+          proxyUrlMsgEl,
+          t('请填写无认证 HTTP 代理地址（例如 http://127.0.0.1:7897）以启用代理。', 'Enter an unauthenticated HTTP proxy URL (e.g. http://127.0.0.1:7897) to enable proxy.'),
+          { isError: !fromToggle }
+        );
+        if (fromToggle) {
+          try { proxyUrlEl.focus(); } catch {}
+        }
+        return Promise.resolve(null);
+      }
+
+      const savedProxy = state.config.proxy || {};
+      const unchanged =
+        wantEnabled === Boolean(savedProxy.enabled) &&
+        rawUrl === String(savedProxy.url || '') &&
+        (rawNoProxy || 'localhost,127.0.0.1,::1') === String(savedProxy.noProxy || 'localhost,127.0.0.1,::1');
+      if (unchanged && !proxyUrlMsgEl.textContent) {
+        if (syncInputs) {
+          if (shadow.activeElement !== proxyUrlEl) proxyUrlEl.value = savedProxy.url || '';
+          if (shadow.activeElement !== proxyNoProxyEl) proxyNoProxyEl.value = savedProxy.noProxy || '';
+        }
+        return Promise.resolve(null);
+      }
+
+      return applyPatch(
+        { proxy: { enabled: wantEnabled, url: rawUrl, noProxy: rawNoProxy } },
+        {
+          onSuccess: () => {
+            setFieldMsg(proxyUrlEl, proxyUrlMsgEl, '');
+            if (syncInputs) {
+              if (shadow.activeElement !== proxyUrlEl) proxyUrlEl.value = state.config.proxy.url || '';
+              if (shadow.activeElement !== proxyNoProxyEl) proxyNoProxyEl.value = state.config.proxy.noProxy || '';
+            }
+            updateProxyStatusDesc();
+            syncPersistentBanner({ force: true });
+          },
+          onError: (err) => {
+            // 关闭代理开关时不被输入框里的未填完脏文本卡住：仅保存关闭状态并恢复已保存的合法地址
+            if (!wantEnabled && fromToggle && rawUrl) {
+              void applyPatch(
+                { proxy: { enabled: false, noProxy: rawNoProxy } },
+                {
+                  onSuccess: () => {
+                    setFieldMsg(proxyUrlEl, proxyUrlMsgEl, '');
+                    proxyUrlEl.value = state.config.proxy.url || '';
+                    if (shadow.activeElement !== proxyNoProxyEl) proxyNoProxyEl.value = state.config.proxy.noProxy || '';
+                    updateProxyStatusDesc();
+                    syncPersistentBanner({ force: true });
+                  },
+                }
+              );
+              return;
+            }
+            setFieldMsg(
+              proxyUrlEl,
+              proxyUrlMsgEl,
+              (err && err.message) || t('代理地址无效。', 'Invalid proxy URL.'),
+              { isError: true }
+            );
+            if (fromToggle) {
+              try { proxyUrlEl.focus(); } catch {}
+            }
+          },
+        }
+      );
+    };
+
+    const scheduleProxyCommit = () => {
+      cancelProxyDebounce();
+      proxyDebounceTimer = setTimeout(() => {
+        proxyDebounceTimer = null;
+        void commitProxy({ syncInputs: false });
+      }, 500);
+    };
+
+    activeTextFlushers.add({
+      flush: () => (proxyDebounceTimer ? commitProxy({ syncInputs: false }) : null),
+      cancel: cancelProxyDebounce,
+    });
+
+    proxyEnabledEl.addEventListener('change', () => {
+      void commitProxy({ syncInputs: true, fromToggle: true });
+    });
+    proxyUrlEl.addEventListener('input', () => {
+      setFieldMsg(proxyUrlEl, proxyUrlMsgEl, '');
+      scheduleProxyCommit();
+    });
+    proxyUrlEl.addEventListener('blur', () => {
+      void commitProxy({ syncInputs: true });
+    });
+    proxyUrlEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void commitProxy({ syncInputs: true });
+      }
+    });
+    proxyNoProxyEl.addEventListener('input', scheduleProxyCommit);
+    proxyNoProxyEl.addEventListener('blur', () => {
+      void commitProxy({ syncInputs: true });
+    });
+    proxyNoProxyEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void commitProxy({ syncInputs: true });
+      }
+    });
+
+    const bindUsageSourceToggle = (id, key) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('change', (e) => {
+        const nextVal = e.target.checked;
+        boardReport = null;
+        void applyPatch(
+          { usage: { sources: { [key]: nextVal } } },
+          {
+            onError: (err) => {
+              e.target.checked = Boolean(state.config.usage.sources[key]);
+              showBanner(t('更新统计来源失败：', 'Failed to update usage source: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
+            },
+          }
+        );
+      });
+    };
+    bindUsageSourceToggle('src-hakimi', 'hakimi');
+    bindUsageSourceToggle('src-official', 'official');
+    bindUsageSourceToggle('src-ssh', 'remoteSsh');
+
+    $('updater-enabled').addEventListener('change', (e) => {
+      const nextVal = e.target.checked;
+      void applyPatch(
+        { updater: { enabled: nextVal } },
+        {
+          onError: (err) => {
+            e.target.checked = Boolean(state.config.updater.enabled);
+            showBanner(t('更新检测开关失败：', 'Failed to update setting: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
+          },
+        }
+      );
+    });
+
+    let repoDebounceTimer = null;
+    const cancelRepoDebounce = () => {
+      if (repoDebounceTimer) {
+        clearTimeout(repoDebounceTimer);
+        repoDebounceTimer = null;
+      }
+    };
+
+    const commitUpdaterRepo = ({ syncInput = false } = {}) => {
+      cancelRepoDebounce();
+      if (isRemote) return Promise.resolve(null);
+      const rawRepo = updaterRepoEl.value.trim();
+      const savedRepo = String(state.config?.updater?.githubRepo || '');
+      if (rawRepo === savedRepo && !updaterRepoMsgEl.textContent) {
+        return Promise.resolve(null);
+      }
+      return applyPatch(
+        { updater: { githubRepo: rawRepo } },
+        {
+          onSuccess: () => {
+            setFieldMsg(updaterRepoEl, updaterRepoMsgEl, '');
+            if (syncInput && shadow.activeElement !== updaterRepoEl) {
+              updaterRepoEl.value = state.config.updater.githubRepo || '';
+            }
+            syncPersistentBanner({ force: true });
+          },
+          onError: (err) => {
+            setFieldMsg(
+              updaterRepoEl,
+              updaterRepoMsgEl,
+              (err && err.message) || t('GitHub 仓库格式无效。', 'Invalid GitHub repository format.'),
+              { isError: true }
+            );
+          },
+        }
+      );
+    };
+
+    const scheduleRepoCommit = () => {
+      cancelRepoDebounce();
+      repoDebounceTimer = setTimeout(() => {
+        repoDebounceTimer = null;
+        void commitUpdaterRepo({ syncInput: false });
+      }, 500);
+    };
+
+    activeTextFlushers.add({
+      flush: () => (repoDebounceTimer ? commitUpdaterRepo({ syncInput: false }) : null),
+      cancel: cancelRepoDebounce,
+    });
+
+    updaterRepoEl.addEventListener('input', () => {
+      setFieldMsg(updaterRepoEl, updaterRepoMsgEl, '');
+      scheduleRepoCommit();
+    });
+    updaterRepoEl.addEventListener('blur', () => {
+      void commitUpdaterRepo({ syncInput: true });
+    });
+    updaterRepoEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void commitUpdaterRepo({ syncInput: true });
+      }
+    });
 
     for (const box of shadow.querySelectorAll('[data-module]')) {
       box.addEventListener('change', (e) => {
-        cfg.modules[box.dataset.module] = e.target.checked;
-        markDirty();
+        const modKey = box.dataset.module;
+        const nextVal = e.target.checked;
+        void applyPatch(
+          { modules: { [modKey]: nextVal } },
+          {
+            onError: (err) => {
+              e.target.checked = Boolean(state.config.modules[modKey]);
+              showBanner(t('更新功能开关失败：', 'Failed to update feature toggle: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
+            },
+          }
+        );
       });
     }
 
@@ -2268,67 +2662,21 @@
       try {
         const picked = await ipcRenderer.invoke('hakimi:pick-folder');
         if (!picked) return;
-        if (!cfg.usage.sources.customDirs.some((d) => d.toLowerCase() === picked.toLowerCase())) {
-          cfg.usage.sources.customDirs.push(picked);
+        const currentDirs = state.config.usage.sources.customDirs || [];
+        if (!currentDirs.some((d) => d.toLowerCase() === picked.toLowerCase())) {
           boardReport = null;
-          renderCustomDirs();
-          markDirty();
+          await applyPatch(
+            { usage: { sources: { customDirs: [...currentDirs, picked] } } },
+            {
+              onSuccess: () => {
+                renderCustomDirs();
+                syncPersistentBanner({ force: true });
+              },
+            }
+          );
         }
       } catch (err) {
         showBanner((err && err.message) || t('无法选择本机目录。', 'Failed to pick local folder.'));
-      }
-    });
-
-    $('btn-save').addEventListener('click', async () => {
-      const prevI18nEnabled = state.config.i18n.enabled;
-      if (cfg.proxy.enabled && !String(cfg.proxy.url || '').trim()) {
-        showBanner(t('请填写代理地址，或关闭 HTTP 代理。', 'Enter a proxy URL or disable HTTP Proxy.'));
-        return;
-      }
-      $('btn-save').disabled = true;
-      try {
-        const result = await ipcRenderer.invoke('hakimi:save-config', cfg);
-        state = result.state;
-        boardReport = null;
-        draftConfig = JSON.parse(JSON.stringify(state.config));
-        Object.assign(cfg, draftConfig);
-        draftDirty = false;
-        dirtyHint.hidden = true;
-
-        if (window.__AGY_I18N_CONFIG__) {
-          window.__AGY_I18N_CONFIG__.enabled = state.config.i18n.enabled;
-          window.__AGY_I18N_CONFIG__.brandTitle = state.config.i18n.brandTitle;
-        }
-        const i18nChanged = prevI18nEnabled !== state.config.i18n.enabled;
-        syncNavButtonLabels(state.config);
-        if (i18nChanged) {
-          const nextZh = isZhMode(state);
-          renderPanel(shadow, state);
-          const freshBanner = shadow.getElementById('status-banner');
-          const freshTxt = shadow.getElementById('status-text');
-          const freshReload = shadow.getElementById('banner-reload');
-          const freshRelaunch = shadow.getElementById('banner-relaunch');
-          if (freshBanner && freshTxt) {
-            freshTxt.textContent = result.requiresRestart
-              ? tr(nextZh, '设置已保存，需重启应用生效。', 'Settings saved. Restart to apply changes.')
-              : tr(nextZh, '设置已保存，刷新页面以应用界面语言。', 'Settings saved. Reload to apply interface language.');
-            if (freshReload) freshReload.hidden = result.requiresRestart;
-            if (freshRelaunch) freshRelaunch.hidden = !result.requiresRestart;
-            freshBanner.hidden = false;
-          }
-          return;
-        }
-        if (result.requiresRestart) {
-          showBanner(t('设置已保存，需重启应用生效。', 'Settings saved. Restart to apply changes.'), { relaunch: true });
-        } else {
-          if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
-          showBanner(t('设置已保存。', 'Settings saved.'));
-        }
-      } catch (err) {
-        showBanner(t('保存失败：', 'Save failed: ') + (err && err.message ? err.message : t('未知错误', 'Unknown error')));
-      } finally {
-        const saveBtnNow = shadow.getElementById('btn-save');
-        if (saveBtnNow) saveBtnNow.disabled = !draftDirty;
       }
     });
 
@@ -2346,10 +2694,14 @@
           renderPanel(shadow, state);
           const freshBanner = shadow.getElementById('status-banner');
           const freshTxt = shadow.getElementById('status-text');
+          const freshReload = shadow.getElementById('banner-reload');
+          const freshRelaunch = shadow.getElementById('banner-relaunch');
           if (freshBanner && freshTxt) {
             freshTxt.textContent = res.shortcutUpdated
               ? t('已应用自定义图标并更新桌面快捷方式。', 'Custom icon applied and desktop shortcut updated.')
               : t('已应用自定义图标。', 'Custom icon applied.');
+            if (freshReload) freshReload.hidden = true;
+            if (freshRelaunch) freshRelaunch.hidden = true;
             freshBanner.hidden = false;
           }
         } else {
@@ -2368,8 +2720,12 @@
           renderPanel(shadow, state);
           const freshBanner = shadow.getElementById('status-banner');
           const freshTxt = shadow.getElementById('status-text');
+          const freshReload = shadow.getElementById('banner-reload');
+          const freshRelaunch = shadow.getElementById('banner-relaunch');
           if (freshBanner && freshTxt) {
             freshTxt.textContent = t('已恢复默认图标。', 'Default icon restored.');
+            if (freshReload) freshReload.hidden = true;
+            if (freshRelaunch) freshRelaunch.hidden = true;
             freshBanner.hidden = false;
           }
         }
@@ -2432,9 +2788,6 @@
       const ghRepo = String(gh.repo || '').trim();
       const ghPageUrl = gh.releaseUrl || gh.htmlUrl || (ghRepo && !gh.invalidFormat ? `https://github.com/${ghRepo}/releases` : '');
       const ghUpdateCmd = gh.updateCommand ? String(gh.updateCommand) : '';
-      const unsavedNote = gh.unsavedRepo
-        ? `<div class="row-desc" style="margin-top:4px;">${t('提示：当前检查的是输入框中的新仓库地址，如需长期生效请点击右下角「保存」。', 'Note: Checked using the unsaved repo input. Click Save below to persist.')}</div>`
-        : '';
       const modeHint = gh.updateMode === 'zip'
         ? `<div class="row-desc" style="margin-top:4px;">${t('当前工具目录未包含 .git，复制的命令将自动下载最新源码压缩包覆盖并重新装配。', 'Tool folder is not a Git clone; the copied command will fetch the latest source archive and rebuild.')}</div>`
         : '';
@@ -2447,7 +2800,7 @@
         const fallbackHint = ghUpdateCmd
           ? `<div class="row-desc" style="margin-top:4px;">${t('在线查询未连通，仍可直接复制下方更新命令在终端拉取最新代码并重装。', 'Online query failed, but you can still copy the update command below to pull and rebuild in terminal.')}</div>`
           : '';
-        ghDesc = t(`在线查询未完成（${escHtml(ghRepo)}）：${escHtml(gh.reason)}`, `Check failed (${escHtml(ghRepo)}): ${escHtml(gh.reason)}`) + fallbackHint + modeHint + unsavedNote;
+        ghDesc = t(`在线查询未完成（${escHtml(ghRepo)}）：${escHtml(gh.reason)}`, `Check failed (${escHtml(ghRepo)}): ${escHtml(gh.reason)}`) + fallbackHint + modeHint;
       } else {
         const pubTime = gh.publishedAt ? ` · ${escHtml(String(gh.publishedAt).slice(0, 10))}` : '';
         let syncNote = '';
@@ -2458,7 +2811,7 @@
             : t(` · 本地 ${escHtml(gh.localSha.slice(0, 7))} → 可更新`, ` · Local ${escHtml(gh.localSha.slice(0, 7))} → Update available`);
         }
         const notesLine = gh.notes ? `<div class="row-desc" style="margin-top:4px;white-space:pre-line;">${escHtml(String(gh.notes).slice(0, 260))}</div>` : '';
-        ghDesc = `${escHtml(ghRepo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${syncNote}${notesLine}${modeHint}${unsavedNote}`;
+        ghDesc = `${escHtml(ghRepo)} · ${escHtml(gh.remoteTag)} (${escHtml(gh.title || t('无标题', 'Untitled'))})${pubTime}${syncNote}${notesLine}${modeHint}`;
       }
 
       if (gh.configured && !gh.invalidFormat) {
@@ -2515,10 +2868,11 @@
       btn.disabled = true;
       btn.textContent = t('检查中…', 'Checking…');
       try {
+        await flushPendingTextInputs();
         dualUpdateResult = await ipcRenderer.invoke('hakimi:dual-update-check', {
-          githubRepo: cfg.updater.githubRepo,
-          proxyEnabled: Boolean(cfg.proxy.enabled),
-          proxyUrl: cfg.proxy.url,
+          githubRepo: updaterRepoEl.value.trim(),
+          proxyEnabled: Boolean(proxyEnabledEl.checked),
+          proxyUrl: proxyUrlEl.value.trim(),
         });
         renderDualUpdateBox(dualUpdateResult);
       } catch (e) {
@@ -2983,6 +3337,9 @@
     if (!layout) {
       removeAccountQuickSwitchCard();
       if (activeLayout && !activeLayout.nav.isConnected) {
+        void flushPendingTextInputs();
+        clearTextFlushers();
+        clearSelectListeners();
         clearKeyRecorder();
         activeLayout = null;
         hakimiActive = false;
@@ -3063,8 +3420,13 @@
 
   ipcRenderer.on('hakimi:config-changed', (_event, payload) => {
     if (payload && payload.config) {
+      const prevBrand = cachedBootInfo?.config?.i18n?.brandTitle;
       cachedBootInfo = { ...(cachedBootInfo || {}), config: payload.config, isRemoteWindow: payload.isRemoteWindow };
+      syncI18nRuntimeConfig(payload.config);
       syncNavButtonLabels(payload.config);
+      if (prevBrand !== payload.config.i18n?.brandTitle && typeof window.__AGY_RUN_FULL_SCAN__ === 'function') {
+        window.__AGY_RUN_FULL_SCAN__();
+      }
     }
   });
 
