@@ -55,8 +55,14 @@
     explorerLocate: bootInfo?.config?.modules?.explorerLocate !== false,
     codeBlockRunner: bootInfo?.config?.modules?.codeBlockRunner === true,
   };
-  let isZh = bootInfo?.config?.i18n?.enabled !== false;
-  const t = (zh, en) => (isZh ? zh : en);
+  const isZh = () => {
+    if (typeof window.__HAKIMI_DETECT_ZH__ === 'function') {
+      return window.__HAKIMI_DETECT_ZH__();
+    }
+    const lang = (document.documentElement && document.documentElement.lang) || (navigator && navigator.language) || '';
+    return !lang || /^zh/i.test(lang);
+  };
+  const t = (zh, en) => (isZh() ? zh : en);
 
   let hostEl = null;
   let shadow = null;
@@ -287,8 +293,11 @@
     `;
   }
 
+  let lastAppliedZh = null;
+
   function applyHostCopy() {
     if (!shadow) return;
+    lastAppliedZh = isZh();
     const locatePop = shadow.getElementById('locate-pop');
     const ctxReveal = shadow.getElementById('ctx-reveal');
     const ctxCopy = shadow.getElementById('ctx-copy');
@@ -323,7 +332,6 @@
     if (!hostEl) {
       hostEl = document.createElement('div');
       hostEl.id = HOST_ID;
-      hostEl.setAttribute('data-hakimi-ignore-i18n', 'true');
       shadow = hostEl.attachShadow({ mode: 'open' });
       shadow.innerHTML = `
         <button type="button" id="locate-pop" class="locate-pop" hidden></button>
@@ -450,6 +458,7 @@
       shadow.adoptedStyleSheets = [hostStyleSheet];
       hostStyleDark = darkNow;
     }
+    if (lastAppliedZh !== isZh()) applyHostCopy();
   }
 
   function showToast(msg) {
@@ -719,7 +728,6 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.setAttribute(RUN_BTN_ATTR, '1');
-    btn.setAttribute('data-hakimi-ignore-i18n', 'true');
     btn.textContent = t('▷ 运行', '▷ Run');
     btn.title = t('确认后在新终端窗口中运行', 'Run in a new terminal window after confirmation');
     Object.assign(btn.style, {
@@ -1017,10 +1025,6 @@
       decorateCodeBlocks();
       return;
     }
-    if (payload && payload.config && payload.config.i18n) {
-      isZh = payload.config.i18n.enabled !== false;
-      applyHostCopy();
-    }
     const mods = payload && payload.config && payload.config.modules;
     if (mods) {
       flags = {
@@ -1033,6 +1037,7 @@
       }
       decorateCodeBlocks();
     }
+    if (lastAppliedZh !== isZh()) applyHostCopy();
   });
 
   if (document.readyState === 'loading') {

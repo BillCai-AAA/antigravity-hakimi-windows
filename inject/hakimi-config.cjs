@@ -12,11 +12,9 @@ const HAKIMI_SHORTCUT_NAME = 'Antigravity 哈基米.lnk';
 
 const DEFAULT_CONFIG = Object.freeze({
   schemaVersion: 1,
-  i18n: {
-    enabled: true,
-    brandTitle: 'hakimi', // 'hakimi' | 'translated' | 'english' | 'hidden'
-  },
   appearance: {
+    brandTitle: 'hakimi', // 'hakimi' | 'translated' | 'english' | 'hidden'
+    uiLanguage: 'auto', // 'auto' | 'zh' | 'en'（仅控制哈基米自身增强面板语言）
     customIconPath: '', // 自定义图标路径（保存在 dataDir/custom-icon.ico）
   },
   proxy: {
@@ -59,6 +57,7 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 const VALID_BRAND_TITLES = new Set(['hakimi', 'translated', 'english', 'hidden']);
+const VALID_UI_LANGUAGES = new Set(['auto', 'zh', 'en']);
 
 function resolveDataDir(overrideDir) {
   if (overrideDir) return path.resolve(overrideDir);
@@ -221,19 +220,25 @@ function normalizeConfig(input) {
   const base = cloneDefaults();
   if (!input || typeof input !== 'object') return base;
 
-  if (input.i18n && typeof input.i18n === 'object') {
-    if (typeof input.i18n.enabled === 'boolean') {
-      base.i18n.enabled = input.i18n.enabled;
-    }
-    if (VALID_BRAND_TITLES.has(input.i18n.brandTitle)) {
-      base.i18n.brandTitle = input.i18n.brandTitle;
-    }
-  }
-
   if (input.appearance && typeof input.appearance === 'object') {
+    if (VALID_BRAND_TITLES.has(input.appearance.brandTitle)) {
+      base.appearance.brandTitle = input.appearance.brandTitle;
+    }
+    if (VALID_UI_LANGUAGES.has(input.appearance.uiLanguage)) {
+      base.appearance.uiLanguage = input.appearance.uiLanguage;
+    }
     if (typeof input.appearance.customIconPath === 'string') {
       base.appearance.customIconPath = input.appearance.customIconPath.trim().slice(0, 500);
     }
+  }
+  // 兼容旧版配置中的 i18n.brandTitle 自动迁移至 appearance.brandTitle
+  if (
+    (!input.appearance || !VALID_BRAND_TITLES.has(input.appearance.brandTitle)) &&
+    input.i18n &&
+    typeof input.i18n === 'object' &&
+    VALID_BRAND_TITLES.has(input.i18n.brandTitle)
+  ) {
+    base.appearance.brandTitle = input.i18n.brandTitle;
   }
 
   if (input.proxy && typeof input.proxy === 'object') {

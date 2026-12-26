@@ -80,9 +80,12 @@
     },
   ];
 
-  function isZhMode(stateOrCfg) {
-    const cfg = (stateOrCfg && stateOrCfg.config) || stateOrCfg || (cachedBootInfo && cachedBootInfo.config);
-    return cfg?.i18n?.enabled !== false;
+  function isZhMode() {
+    if (typeof window.__HAKIMI_DETECT_ZH__ === 'function') {
+      return window.__HAKIMI_DETECT_ZH__();
+    }
+    const lang = (document.documentElement && document.documentElement.lang) || (navigator && navigator.language) || '';
+    return !lang || /^zh/i.test(lang);
   }
 
   function tr(zhMode, zhText, enText) {
@@ -283,7 +286,6 @@
       ? window.__HAKIMI_BOOT_INFO__
       : ipcRenderer.sendSync('hakimi:get-boot-config');
   } catch {}
-  const pageBootI18nEnabled = cachedBootInfo?.config?.i18n?.enabled !== false;
   const activeTextFlushers = new Set();
   let patchQueue = Promise.resolve();
   let recordingKey = '';
@@ -296,13 +298,6 @@
     effortUp: 'Alt+Shift+ArrowUp',
     effortDown: 'Alt+Shift+ArrowDown',
   };
-
-  function syncI18nRuntimeConfig(cfg) {
-    if (!cfg || !cfg.i18n || !window.__AGY_I18N_CONFIG__) return;
-    window.__AGY_I18N_CONFIG__.enabled = cfg.i18n.enabled !== false;
-    window.__AGY_I18N_CONFIG__.language = cfg.i18n.enabled !== false ? 'zh-CN' : 'en';
-    window.__AGY_I18N_CONFIG__.brandTitle = cfg.i18n.brandTitle || 'hakimi';
-  }
 
   function clearTextFlushers() {
     for (const flusher of [...activeTextFlushers]) {
@@ -2046,6 +2041,11 @@
       { value: 'english', label: 'Antigravity', desc: t('保持官方英文名称', 'Keep the official English title') },
       { value: 'hidden', label: t('隐藏', 'Hidden'), desc: t('不显示左上角文字', 'Hide the top-left brand text') },
     ];
+    const uiLangOptions = [
+      { value: 'auto', label: t('跟随官方', 'Auto'), desc: t('自动跟随官方 Antigravity 当前界面语言', 'Follow Antigravity\'s native UI language') },
+      { value: 'zh', label: '简体中文', desc: t('哈基米增强面板固定使用简体中文', 'Always display Hakimi panels in Simplified Chinese') },
+      { value: 'en', label: 'English', desc: t('哈基米增强面板固定使用英文', 'Always display Hakimi panels in English') },
+    ];
 
     shadow.innerHTML = `
       <div class="wrap">
@@ -2061,8 +2061,8 @@
 
         <div id="remote-notice-banner" class="banner" ${isRemote ? '' : 'hidden'}>
           <span>${t(
-            '当前为 Remote SSH 远端窗口（只读模式）：语言、标题、模型隐藏与快捷键已同步本机设置；如需修改全局配置、切换多账号或同步更新，请在本地桌面窗口中操作。',
-            'Remote SSH window (read-only): language, title, model visibility, and shortcuts follow your local settings. Edit global config, accounts, or updates in a local desktop window.'
+            '当前为 Remote SSH 远端窗口（只读模式）：标题、模型隐藏与快捷键已同步本机设置；如需修改全局配置、切换多账号或同步更新，请在本地桌面窗口中操作。',
+            'Remote SSH window (read-only): title, model visibility, and shortcuts follow your local settings. Edit global config, accounts, or updates in a local desktop window.'
           )}</span>
         </div>
 
@@ -2074,21 +2074,21 @@
           </div>
         </div>
 
-        <h2 class="sec-title">${t('外观与语言', 'Appearance & Language')}</h2>
+        <h2 class="sec-title">${t('外观', 'Appearance')}</h2>
         <section class="card">
           <div class="row">
             <div class="row-info">
-              <div class="row-label">${t('界面中文', 'Chinese UI')}</div>
-              <div class="row-desc">${t('优先加载官方内置中文语言包并补译缺口文案，关闭后恢复官方英文。', 'Load the built-in official Chinese language pack with gap fallbacks. Disable to use official English.')}</div>
+              <div class="row-label">${t('哈基米界面语言', 'Hakimi UI Language')}</div>
+              <div class="row-desc">${t('仅控制哈基米自身增强面板的显示语言，不影响官方 Antigravity 语言设置。', 'Controls only Hakimi\'s own enhancement panels without affecting Antigravity\'s native language.')}</div>
             </div>
-            ${renderSwitch('i18n-enabled', Boolean(cfg.i18n.enabled), roAttr)}
+            ${renderPillSelect('appearance-ui-lang', uiLangOptions, (cfg.appearance && cfg.appearance.uiLanguage) || 'auto', '', isRemote)}
           </div>
           <div class="row">
             <div class="row-info">
               <div class="row-label">${t('应用标题', 'App Title')}</div>
               <div class="row-desc">${t('自定义窗口左上角显示的品牌名称。', 'Customize the brand title shown in the top-left corner.')}</div>
             </div>
-            ${renderPillSelect('i18n-brand', brandOptions, cfg.i18n.brandTitle || 'hakimi', '', isRemote)}
+            ${renderPillSelect('appearance-brand', brandOptions, (cfg.appearance && cfg.appearance.brandTitle) || 'hakimi', '', isRemote)}
           </div>
           <div class="row">
             <div class="row-info">
@@ -2240,22 +2240,11 @@
 
     function syncPersistentBanner({ force = false } = {}) {
       if (transientBannerActive && !force) return;
-      const i18nReloadPending = (state.config?.i18n?.enabled !== false) !== pageBootI18nEnabled;
       const proxyRestartPending = Boolean(state.proxyRestartPending);
-      if (i18nReloadPending && proxyRestartPending) {
-        showBanner(
-          t('界面语言与代理设置已更新，重启应用后全部生效。', 'Language and proxy settings updated. Restart to apply all changes.'),
-          { relaunch: true, transient: false }
-        );
-      } else if (proxyRestartPending) {
+      if (proxyRestartPending) {
         showBanner(
           t('代理设置已更新，重启应用后应用于语言服务。', 'Proxy settings updated. Restart to apply to the language server.'),
           { relaunch: true, transient: false }
-        );
-      } else if (i18nReloadPending) {
-        showBanner(
-          t('界面语言已更新，刷新页面以完整应用。', 'Interface language updated. Reload to apply across the app.'),
-          { reload: true, transient: false }
         );
       } else {
         transientBannerActive = false;
@@ -2305,7 +2294,12 @@
           const result = await ipcRenderer.invoke('hakimi:patch-config', patch);
           state = result.state;
           cachedBootInfo = { ...(cachedBootInfo || {}), config: state.config, isRemoteWindow: state.isRemoteWindow };
-          syncI18nRuntimeConfig(state.config);
+          if (typeof window.__HAKIMI_SET_UI_LANGUAGE__ === 'function') {
+            window.__HAKIMI_SET_UI_LANGUAGE__((state.config.appearance && state.config.appearance.uiLanguage) || 'auto');
+          }
+          if (typeof window.__HAKIMI_SET_BRAND_TITLE__ === 'function') {
+            window.__HAKIMI_SET_BRAND_TITLE__((state.config.appearance && state.config.appearance.brandTitle) || 'hakimi');
+          }
           syncNavButtonLabels(state.config);
           if (typeof onSuccess === 'function') {
             onSuccess(result);
@@ -2370,38 +2364,54 @@
       subBtn.addEventListener('click', () => void openSubpage(subBtn.dataset.openSub));
     }
 
-    $('i18n-enabled').addEventListener('change', (e) => {
-      const nextVal = e.target.checked;
-      void applyPatch(
-        { i18n: { enabled: nextVal } },
-        {
-          onSuccess: () => {
-            renderPanel(shadow, state);
-          },
-          onError: (err) => {
-            e.target.checked = Boolean(state.config.i18n.enabled);
-            showBanner(t('更新界面语言失败：', 'Failed to update language: ') + ((err && err.message) || t('未知错误', 'Unknown error')));
-          },
-        }
-      );
-    });
-
     bindPillSelects(shadow, {
-      'i18n-brand': (val) => {
-        if (window.__AGY_I18N_CONFIG__) {
-          window.__AGY_I18N_CONFIG__.brandTitle = val;
-          if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
+      'appearance-ui-lang': (val) => {
+        const prevLang = (state.config.appearance && state.config.appearance.uiLanguage) || 'auto';
+        if (typeof window.__HAKIMI_SET_UI_LANGUAGE__ === 'function') {
+          window.__HAKIMI_SET_UI_LANGUAGE__(val);
         }
+        syncNavButtonLabels();
         void applyPatch(
-          { i18n: { brandTitle: val } },
+          { appearance: { uiLanguage: val } },
           {
             onSuccess: () => {
-              if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
+              renderPanel(shadow, state);
+            },
+            onError: (err) => {
+              if (typeof window.__HAKIMI_SET_UI_LANGUAGE__ === 'function') {
+                window.__HAKIMI_SET_UI_LANGUAGE__(prevLang);
+              }
+              syncNavButtonLabels();
+              renderPanel(shadow, state);
+              const freshBanner = shadow.getElementById('status-banner');
+              const freshTxt = shadow.getElementById('status-text');
+              const freshReload = shadow.getElementById('banner-reload');
+              const freshRelaunch = shadow.getElementById('banner-relaunch');
+              if (freshBanner && freshTxt) {
+                freshTxt.textContent = t('更新界面语言失败：', 'Failed to update language: ') + ((err && err.message) || t('未知错误', 'Unknown error'));
+                if (freshReload) freshReload.hidden = true;
+                if (freshRelaunch) freshRelaunch.hidden = true;
+                freshBanner.hidden = false;
+              }
+            },
+          }
+        );
+      },
+      'appearance-brand': (val) => {
+        const prevBrand = (state.config.appearance && state.config.appearance.brandTitle) || 'hakimi';
+        if (typeof window.__HAKIMI_SET_BRAND_TITLE__ === 'function') {
+          window.__HAKIMI_SET_BRAND_TITLE__(val);
+        }
+        void applyPatch(
+          { appearance: { brandTitle: val } },
+          {
+            onSuccess: () => {
               syncPersistentBanner({ force: true });
             },
             onError: (err) => {
-              syncI18nRuntimeConfig(state.config);
-              if (typeof window.__AGY_RUN_FULL_SCAN__ === 'function') window.__AGY_RUN_FULL_SCAN__();
+              if (typeof window.__HAKIMI_SET_BRAND_TITLE__ === 'function') {
+                window.__HAKIMI_SET_BRAND_TITLE__(prevBrand);
+              }
               renderPanel(shadow, state);
               const freshBanner = shadow.getElementById('status-banner');
               const freshTxt = shadow.getElementById('status-text');
@@ -2908,7 +2918,6 @@
     if (!host) {
       host = document.createElement('div');
       host.id = HOST_ID;
-      host.setAttribute('data-hakimi-ignore-i18n', 'true');
       // 保持较低 z-index 且不覆盖设置弹窗右上角绝对定位的关闭按钮
       host.style.cssText = 'position:relative;z-index:0;flex:1 1 auto;min-width:0;width:100%;max-width:100%;height:100%;overflow-y:auto;box-sizing:border-box;background:transparent;';
       host.attachShadow({ mode: 'open' });
@@ -3291,7 +3300,6 @@
       removeAccountQuickSwitchCard();
       const host = document.createElement('div');
       host.id = ACC_QUICK_HOST_ID;
-      host.setAttribute('data-hakimi-ignore-i18n', 'true');
       host.style.cssText = 'display:block;width:100%;max-width:760px;box-sizing:border-box;flex-shrink:0;';
       const sh = host.attachShadow({ mode: 'open' });
       if (stillTarget.mode === 'after' && stillTarget.refEl && stillTarget.refEl.parentElement === stillTarget.container) {
@@ -3354,7 +3362,6 @@
       if (btn.tagName === 'BUTTON') btn.type = 'button';
       btn.className = templateItem.className;
       btn.setAttribute(NAV_ATTR, 'true');
-      btn.setAttribute('data-hakimi-ignore-i18n', 'true');
       btn.setAttribute('aria-selected', 'false');
       btn.style.cursor = 'pointer';
       btn.textContent = tr(isZhMode(cachedBootInfo), '哈基米设置', 'Hakimi');
@@ -3386,6 +3393,7 @@
       }
     }
 
+    syncNavButtonLabels();
     void syncAccountQuickSwitchCard(layout);
   }
 
@@ -3420,12 +3428,21 @@
 
   ipcRenderer.on('hakimi:config-changed', (_event, payload) => {
     if (payload && payload.config) {
-      const prevBrand = cachedBootInfo?.config?.i18n?.brandTitle;
+      const prevBrand = cachedBootInfo?.config?.appearance?.brandTitle;
+      const prevUiLang = cachedBootInfo?.config?.appearance?.uiLanguage;
       cachedBootInfo = { ...(cachedBootInfo || {}), config: payload.config, isRemoteWindow: payload.isRemoteWindow };
-      syncI18nRuntimeConfig(payload.config);
+      if (typeof window.__HAKIMI_SET_UI_LANGUAGE__ === 'function') {
+        window.__HAKIMI_SET_UI_LANGUAGE__((payload.config.appearance && payload.config.appearance.uiLanguage) || 'auto');
+      }
+      if (prevBrand !== payload.config.appearance?.brandTitle && typeof window.__HAKIMI_SET_BRAND_TITLE__ === 'function') {
+        window.__HAKIMI_SET_BRAND_TITLE__((payload.config.appearance && payload.config.appearance.brandTitle) || 'hakimi');
+      }
       syncNavButtonLabels(payload.config);
-      if (prevBrand !== payload.config.i18n?.brandTitle && typeof window.__AGY_RUN_FULL_SCAN__ === 'function') {
-        window.__AGY_RUN_FULL_SCAN__();
+      if (prevUiLang !== payload.config.appearance?.uiLanguage && hakimiActive) {
+        const host = document.getElementById(HOST_ID);
+        if (host && host.shadowRoot) {
+          renderPanel(host.shadowRoot, payload);
+        }
       }
     }
   });

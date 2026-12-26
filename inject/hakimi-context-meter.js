@@ -13,12 +13,20 @@
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  function isZh() {
+    if (typeof window.__HAKIMI_DETECT_ZH__ === 'function') {
+      return window.__HAKIMI_DETECT_ZH__();
+    }
+    const lang = (document.documentElement && document.documentElement.lang) || (navigator && navigator.language) || '';
+    return !lang || /^zh/i.test(lang);
+  }
+
   function fmtNum(n) {
-    return new Intl.NumberFormat(isZh ? 'zh-CN' : 'en-US').format(Number(n) || 0);
+    return new Intl.NumberFormat(isZh() ? 'zh-CN' : 'en-US').format(Number(n) || 0);
   }
 
   function t(zh, en) {
-    return isZh ? zh : en;
+    return isZh() ? zh : en;
   }
 
   function escHtml(s) {
@@ -184,7 +192,7 @@
    * 卡片特征：浮层容器内同时出现 "Context Window"（或"上下文窗口"）标题与 "used" / "tokens" / "Usage" 文案。
    */
   function findOpenContextWindowPopover() {
-    // 兼容英文原版与中文汉化词典翻译（「上下文窗口大小」/「上下文窗口」/「上下文占用」，P1-09）
+    // 兼容英文原版与官方中文界面（「上下文窗口大小」/「上下文窗口」/「上下文占用」，P1-09）
     const titleRe = /^(?:Context\s+Window|上下文窗口(?:大小)?|上下文占用)$/i;
     const allNodes = document.querySelectorAll('div, span, h1, h2, h3, h4, p, header');
     for (const el of allNodes) {
@@ -326,7 +334,6 @@
     }
   } catch {}
 
-  let isZh = bootCfg?.i18n?.enabled !== false;
   let lastHref = String(window.location.href || '');
 
   let moduleFlags = {
@@ -716,7 +723,6 @@
         if (!popoverBarHost) {
           popoverBarHost = document.createElement('span');
           popoverBarHost.id = POPOVER_BAR_ID;
-          popoverBarHost.setAttribute('data-hakimi-ignore-i18n', 'true');
           popoverBarShadow = popoverBarHost.attachShadow({ mode: 'open' });
           popoverBarShadow.innerHTML = `
             <button type="button" class="pbtn" id="pb-detail" aria-pressed="false">
@@ -811,12 +817,16 @@
 
     // 仅当进入具体会话页且原生 Context and quota indicator 关闭时，显示顶栏浮窗
     applyThemeStyles();
+    if (lastAppliedZh !== isZh()) applyStaticUiCopy();
     capsuleShell.hidden = false;
     renderLiveCapsule();
   }
 
+  let lastAppliedZh = null;
+
   function applyStaticUiCopy() {
     if (!shadow) return;
+    lastAppliedZh = isZh();
     const grip = shadow.getElementById('drag-grip');
     const trigger = shadow.getElementById('metric-trigger');
     const compactBtn = shadow.getElementById('btn-compact');
@@ -1004,7 +1014,6 @@
     if (!hostEl) {
       hostEl = document.createElement('div');
       hostEl.id = 'context-meter-root';
-      hostEl.setAttribute('data-hakimi-ignore-i18n', 'true');
       shadow = hostEl.attachShadow({ mode: 'open' });
       applyThemeStyles();
 
@@ -1167,11 +1176,6 @@
       isRemoteWindow = payload.isRemoteWindow;
     }
     const cfg = payload && payload.config;
-    if (cfg && cfg.i18n) {
-      isZh = cfg.i18n.enabled !== false;
-      applyStaticUiCopy();
-      if (popoverBarHost && popoverBarHost.isConnected) renderPopoverBar();
-    }
     const mods = cfg && cfg.modules;
     if (mods) {
       moduleFlags = {
@@ -1180,6 +1184,10 @@
       };
     }
     ensureMounted();
+    if (lastAppliedZh !== isZh()) {
+      applyStaticUiCopy();
+      if (popoverBarHost && popoverBarHost.isConnected) renderPopoverBar();
+    }
   });
 
   document.addEventListener('visibilitychange', () => {

@@ -1087,46 +1087,6 @@ function applyConfiguredIcon(targetWin) {
   } catch {}
 }
 
-let officialI18nRedirectInstalled = false;
-function setupOfficialI18nRedirect() {
-  if (officialI18nRedirectInstalled) return;
-  try {
-    const defaultSes = session && session.defaultSession;
-    if (!defaultSes || !defaultSes.webRequest || typeof defaultSes.webRequest.onBeforeRequest !== 'function') {
-      return;
-    }
-    officialI18nRedirectInstalled = true;
-    defaultSes.webRequest.onBeforeRequest(
-      {
-        urls: [
-          'http://127.0.0.1:*/i18n/en.json*',
-          'http://localhost:*/i18n/en.json*',
-          'http://127.0.0.1:*/*/i18n/en.json*',
-          'http://localhost:*/*/i18n/en.json*',
-        ],
-      },
-      (details, callback) => {
-        try {
-          const i18nEnabled = !(currentConfig && currentConfig.i18n && currentConfig.i18n.enabled === false);
-          if (i18nEnabled && details && typeof details.url === 'string') {
-            const parsed = new URL(details.url);
-            if (
-              parsed.protocol === 'http:' &&
-              (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
-              parsed.pathname.endsWith('/i18n/en.json')
-            ) {
-              parsed.pathname = parsed.pathname.replace(/\/i18n\/en\.json$/, '/i18n/zh-CN.json');
-              callback({ redirectURL: parsed.toString() });
-              return;
-            }
-          }
-        } catch {}
-        callback({});
-      }
-    );
-  } catch {}
-}
-
 async function ensureWindowsNotificationShortcuts() {
   if (process.platform !== 'win32') return;
   try {
@@ -1149,13 +1109,11 @@ async function ensureWindowsNotificationShortcuts() {
 
 if (typeof app.whenReady === 'function') {
   void app.whenReady().then(() => {
-    setupOfficialI18nRedirect();
     void ensureWindowsNotificationShortcuts();
   }).catch(() => {});
 }
 
 app.on('browser-window-created', (_event, win) => {
-  setupOfficialI18nRedirect();
   applyConfiguredIcon(win);
   win.once('ready-to-show', () => applyConfiguredIcon(win));
 });
@@ -1189,7 +1147,7 @@ function buildStatePayload(webContents) {
   };
 }
 
-// 同步读取初始配置，供 preload 阶段零闪烁决定汉化/品牌标题状态
+// 同步读取初始配置，供 preload 阶段零闪烁决定品牌标题与各模块状态
 ipcMain.on('hakimi:get-boot-config', (event) => {
   try {
     requireLocalHub(event);
@@ -1215,8 +1173,15 @@ function mergeConfigPatch(baseCfg, patch) {
   const next = JSON.parse(JSON.stringify(baseCfg));
   if (!patch || typeof patch !== 'object') return next;
 
-  if (patch.i18n && typeof patch.i18n === 'object') {
-    next.i18n = { ...(next.i18n || {}), ...patch.i18n };
+  if (patch.appearance && typeof patch.appearance === 'object') {
+    const nextApp = { ...(next.appearance || {}) };
+    if (typeof patch.appearance.brandTitle === 'string') {
+      nextApp.brandTitle = patch.appearance.brandTitle;
+    }
+    if (typeof patch.appearance.uiLanguage === 'string') {
+      nextApp.uiLanguage = patch.appearance.uiLanguage;
+    }
+    next.appearance = nextApp;
   }
   if (patch.proxy && typeof patch.proxy === 'object') {
     next.proxy = { ...(next.proxy || {}), ...patch.proxy };
@@ -1265,14 +1230,7 @@ function commitConfigUpdate(event, nextConfig) {
     throw new Error(check.error);
   }
   const prevUpdaterEnabled = Boolean(currentConfig.updater.enabled);
-  const prevI18nEnabled = currentConfig.i18n.enabled !== false;
   currentConfig = saveConfig(nextConfig, dataDir);
-  const nextI18nEnabled = currentConfig.i18n.enabled !== false;
-  if (prevI18nEnabled !== nextI18nEnabled) {
-    try {
-      void session?.defaultSession?.clearCache?.().catch(() => {});
-    } catch {}
-  }
   if (prevUpdaterEnabled !== Boolean(currentConfig.updater.enabled)) {
     try {
       if (activeUpdaterContext && activeUpdaterContext.autoUpdater) {

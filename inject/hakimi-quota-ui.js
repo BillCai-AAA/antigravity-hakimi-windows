@@ -84,8 +84,14 @@
   } catch {}
 
   let isRemoteWindow = Boolean(bootInfo && bootInfo.isRemoteWindow);
-  let isZh = bootCfg?.i18n?.enabled !== false;
-  const t = (zh, en) => (isZh ? zh : en);
+  const isZh = () => {
+    if (typeof window.__HAKIMI_DETECT_ZH__ === 'function') {
+      return window.__HAKIMI_DETECT_ZH__();
+    }
+    const lang = (document.documentElement && document.documentElement.lang) || (navigator && navigator.language) || '';
+    return !lang || /^zh/i.test(lang);
+  };
+  const t = (zh, en) => (isZh() ? zh : en);
 
   let modules = {
     effortShortcuts: bootCfg?.modules?.effortShortcuts !== false,
@@ -144,9 +150,6 @@
     }
     const cfg = state && state.config;
     if (!cfg) return;
-    if (cfg.i18n) {
-      isZh = cfg.i18n.enabled !== false;
-    }
     if (cfg.modules) {
       modules = {
         effortShortcuts: cfg.modules.effortShortcuts !== false,
@@ -482,7 +485,6 @@
     if (!overlayHost) {
       overlayHost = document.createElement('div');
       overlayHost.id = OVERLAY_HOST_ID;
-      overlayHost.setAttribute('data-hakimi-ignore-i18n', 'true');
       overlayShadow = overlayHost.attachShadow({ mode: 'open' });
       document.body.appendChild(overlayHost);
     }
@@ -678,18 +680,18 @@
               <input type="checkbox" data-vis-model="${escHtml(label)}" ${hidden ? '' : 'checked'} />
             </label>`;
           }).join('')
-        : `<div class="muted" style="padding:12px 0;">暂未扫描到模型列表。请先点击一次对话输入框下方的模型选择器，或点击下方「扫描原生模型列表」。</div>`;
+        : `<div class="muted" style="padding:12px 0;">${t('暂未扫描到模型列表。请先点击一次对话输入框下方的模型选择器，或点击下方「扫描原生列表」。', 'No models scanned yet. Open the native model selector below the chat input or click "Scan Native List".')}</div>`;
 
       box.innerHTML = `
         <div class="box-head">
-          <h3>原生模型列表显示 / 隐藏管理</h3>
+          <h3>${t('原生模型列表显示 / 隐藏管理', 'Model Visibility')}</h3>
           <div style="display:flex;gap:6px;">
-            <button type="button" id="vis-scan">扫描原生列表</button>
-            <button type="button" id="vis-reset">全部显示</button>
-            <button type="button" id="ov-close">完成</button>
+            <button type="button" id="vis-scan">${t('扫描原生列表', 'Scan Native List')}</button>
+            <button type="button" id="vis-reset">${t('全部显示', 'Show All')}</button>
+            <button type="button" id="ov-close">${t('完成', 'Done')}</button>
           </div>
         </div>
-        <div class="muted" style="margin-bottom:8px;">取消勾选即可在原生模型选择器中隐藏该模型，并同步从快捷键循环中排除（全局持久化）。</div>
+        <div class="muted" style="margin-bottom:8px;">${t('取消勾选即可在原生模型选择器中隐藏该模型，并同步从快捷键循环中排除（全局持久化）。', 'Uncheck to hide a model from the native picker and exclude it from shortcut cycling (saved globally).')}</div>
         ${rows}
       `;
 

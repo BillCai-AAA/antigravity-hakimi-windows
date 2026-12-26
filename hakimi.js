@@ -48,7 +48,7 @@ const MAIN_HELPERS = [
   'hakimi-updater-dual.cjs',
 ];
 const PRELOAD_MODULES = [
-  'preload-inject.js',
+  'hakimi-brand-title.js',
   'hakimi-settings-ui.js',
   'hakimi-context-meter.js',
   'hakimi-quota-ui.js',
@@ -410,7 +410,7 @@ function checkAnchors() {
       updater.includes('async function quitAndInstall(isSilent = false) {'),
   });
   r.push({ name: 'utils.js has registerPreviewViewer(hubContents)', pass: utils.includes('(0, previewViewers_1.registerPreviewViewer)(hubContents);') });
-  r.push({ name: 'preload.js is still clean (no __AGY_I18N_DATA__)', pass: !preload.includes('__AGY_I18N_DATA__') });
+  r.push({ name: 'preload.js is still clean (no Hakimi injection)', pass: !preload.includes('__HAKIMI_SETTINGS_UI_LOADED__') && !preload.includes('__AGY_I18N_DATA__') });
   r.push({
     name: 'language_server.exe account-gate patch point (symbol or free-tier branch)',
     pass: true,
@@ -917,7 +917,7 @@ function cmdStatus() {
   const cfg = readConfig(DATA_DIR);
   console.log('user config     : ' + getConfigPath(DATA_DIR));
   console.log('proxy setting   : ' + (cfg.proxy.enabled ? 'enabled (custom HTTP proxy)' : 'disabled (system/direct)'));
-  console.log('i18n setting    : ' + (cfg.i18n.enabled ? 'enabled (brand=' + cfg.i18n.brandTitle + ')' : 'disabled'));
+  console.log('brand title     : ' + (cfg.appearance?.brandTitle || 'hakimi'));
 
   const copyAsar = path.join(COPY, 'resources', 'app.asar');
   if (!fs.existsSync(copyAsar)) { console.log('copy: not installed'); return; }
